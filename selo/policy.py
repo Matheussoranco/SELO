@@ -64,19 +64,11 @@ class NullPolicyHook:
 class PolicyHook(NullPolicyHook):
     """Envolve um chamavel de politica externo com falha fechada."""
 
-    def __init__(
-        self, callback: Callable[[PolicyEvent], Any], spec: str = ""
-    ) -> None:
-        self.callback = callback
-        self.spec = spec
-
-    @property
-    def fn(self) -> Callable[[PolicyEvent], Any]:
-        return self.callback
-
-    @property
-    def name(self) -> str:
-        return self.spec
+    def __init__(self, fn: Callable[[PolicyEvent], Any], name: str = "") -> None:
+        # `fn` and `name` are public: keyword callers and attribute users
+        # of `Hook` depend on them.
+        self.fn = fn
+        self.name = name
 
     def check(
         self,
@@ -93,7 +85,7 @@ class PolicyHook(NullPolicyHook):
             direction, stage, peer_id, peer_org, method, copy.deepcopy(rpc)
         )
         try:
-            self.callback(event)
+            self.fn(event)
         except PolicyDenied as e:
             raise SeloError("policy_denied", e.reason) from None
         except Exception as e:  # noqa: BLE001 - falha fechada

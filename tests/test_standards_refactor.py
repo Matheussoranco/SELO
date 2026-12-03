@@ -322,5 +322,27 @@ class OrchestrationAndCleanupTest(unittest.TestCase):
         self.assertEqual(ss_send.h, ss_recv.h)
 
 
+    def test_hook_and_handshake_keep_their_public_surface(self) -> None:
+        from selo.crypto.noise import HandshakeState
+        from selo.policy import Hook
+
+        def allow(event):
+            return None
+
+        def deny(event):
+            raise RuntimeError("x")
+
+        hook = Hook(fn=allow, name="audit")
+        self.assertIs(hook.fn, allow)
+        self.assertEqual(hook.name, "audit")
+        self.assertEqual(Hook(allow).name, "")
+        hook.fn, hook.name = deny, "other"  # both were plain attributes
+        self.assertEqual(hook.name, "other")
+        with self.assertRaises(SeloError):  # the assigned callable is the one used
+            hook.check("inbound", "request", "peer", None, {"method": "m"})
+
+        self.assertIsInstance(HandshakeState.idx, property)
+        self.assertIsNotNone(HandshakeState.idx.fset)
+
 if __name__ == "__main__":
     unittest.main()

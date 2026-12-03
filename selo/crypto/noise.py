@@ -179,6 +179,10 @@ class HandshakeState:
     def idx(self) -> int:
         return self.message_index
 
+    @idx.setter
+    def idx(self, value: int) -> None:
+        self.message_index = value
+
     def my_turn(self) -> bool:
         return (self.message_index % 2 == 0) == self.initiator
 
