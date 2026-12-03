@@ -293,6 +293,34 @@ class OrchestrationAndCleanupTest(unittest.TestCase):
             payload = json.loads(resp.body)
             self.assertEqual(payload["error"]["code"], -32601)
 
+    def test_noise_keyword_argument_compatibility(self) -> None:
+        from selo.crypto.noise import CipherState, SymmetricState, noise_hkdf
+
+        k1, k2 = noise_hkdf(ck=b"\x01" * 32, ikm=b"\x02" * 32, n=2)
+        self.assertEqual(len(k1), 32)
+        self.assertEqual(len(k2), 32)
+        k1_3, k2_3, k3_3 = noise_hkdf(ck=b"\x01" * 32, ikm=b"\x02" * 32, n=3)
+        self.assertEqual((k1_3, k2_3), (k1, k2))
+        self.assertEqual(len(k3_3), 32)
+
+        empty_cs = CipherState(k=None)
+        self.assertFalse(empty_cs.has_key())
+        self.assertEqual(empty_cs.encrypt_with_ad(ad=b"ad", pt=b"plain"), b"plain")
+        self.assertEqual(empty_cs.decrypt_with_ad(ad=b"ad", ct=b"plain"), b"plain")
+
+        enc = CipherState(k=k1)
+        dec = CipherState(k=k1)
+        ct = enc.encrypt_with_ad(ad=b"hdr", pt=b"hello")
+        self.assertEqual(dec.decrypt_with_ad(ad=b"hdr", ct=ct), b"hello")
+
+        ss_send = SymmetricState(protocol_name=b"Noise_XX_25519_ChaChaPoly_SHA256")
+        ss_recv = SymmetricState(protocol_name=b"Noise_XX_25519_ChaChaPoly_SHA256")
+        ss_send.mix_key(ikm=b"\x03" * 32)
+        ss_recv.mix_key(ikm=b"\x03" * 32)
+        wire = ss_send.encrypt_and_hash(pt=b"secret")
+        self.assertEqual(ss_recv.decrypt_and_hash(ct=wire), b"secret")
+        self.assertEqual(ss_send.h, ss_recv.h)
+
 
 if __name__ == "__main__":
     unittest.main()

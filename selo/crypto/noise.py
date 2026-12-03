@@ -42,14 +42,12 @@ PATTERNS = {
 ONE_WAY = {"N"}
 
 
-def noise_hkdf(
-    chaining_key: bytes, input_key_material: bytes, num_outputs: int
-) -> tuple[bytes, ...]:
+def noise_hkdf(ck: bytes, ikm: bytes, n: int) -> tuple[bytes, ...]:
     """HKDF especificada pelo Noise (secao 4.3): retorna 2 ou 3 chaves de 32 bytes."""
-    temp_key = hmac_sha256(chaining_key, input_key_material)
+    temp_key = hmac_sha256(ck, ikm)
     output1 = hmac_sha256(temp_key, b"\x01")
     output2 = hmac_sha256(temp_key, output1 + b"\x02")
-    if num_outputs == 2:
+    if n == 2:
         return output1, output2
     output3 = hmac_sha256(temp_key, output2 + b"\x03")
     return output1, output2, output3
@@ -58,8 +56,8 @@ def noise_hkdf(
 class CipherState:
     """Estado de cifra Noise: chave simetrica (`k`) e contador de nonce (`n`)."""
 
-    def __init__(self, key: bytes | None = None) -> None:
-        self.k: bytes | None = key
+    def __init__(self, k: bytes | None = None) -> None:
+        self.k: bytes | None = k
         self.n: int = 0
 
     def has_key(self) -> bool:
@@ -70,17 +68,17 @@ class CipherState:
             raise SeloError("noise_nonce_exhausted")
         return b"\x00" * 4 + self.n.to_bytes(8, "little")
 
-    def encrypt_with_ad(self, associated_data: bytes, plaintext: bytes) -> bytes:
+    def encrypt_with_ad(self, ad: bytes, pt: bytes) -> bytes:
         if self.k is None:
-            return plaintext
-        ciphertext = aead_seal(self.k, self._nonce(), associated_data, plaintext)
+            return pt
+        ciphertext = aead_seal(self.k, self._nonce(), ad, pt)
         self.n += 1
         return ciphertext
 
-    def decrypt_with_ad(self, associated_data: bytes, ciphertext: bytes) -> bytes:
+    def decrypt_with_ad(self, ad: bytes, ct: bytes) -> bytes:
         if self.k is None:
-            return ciphertext
-        plaintext = aead_open(self.k, self._nonce(), associated_data, ciphertext)
+            return ct
+        plaintext = aead_open(self.k, self._nonce(), ad, ct)
         self.n += 1
         return plaintext
 
@@ -97,21 +95,21 @@ class SymmetricState:
         self.ck = self.h
         self.cs = CipherState()
 
-    def mix_key(self, input_key_material: bytes) -> None:
-        self.ck, temp_key = noise_hkdf(self.ck, input_key_material, 2)
+    def mix_key(self, ikm: bytes) -> None:
+        self.ck, temp_key = noise_hkdf(self.ck, ikm, 2)
         self.cs = CipherState(temp_key[:32])
 
     def mix_hash(self, data: bytes) -> None:
         self.h = sha256(self.h, data)
 
-    def encrypt_and_hash(self, plaintext: bytes) -> bytes:
-        ciphertext = self.cs.encrypt_with_ad(self.h, plaintext)
+    def encrypt_and_hash(self, pt: bytes) -> bytes:
+        ciphertext = self.cs.encrypt_with_ad(self.h, pt)
         self.mix_hash(ciphertext)
         return ciphertext
 
-    def decrypt_and_hash(self, ciphertext: bytes) -> bytes:
-        plaintext = self.cs.decrypt_with_ad(self.h, ciphertext)
-        self.mix_hash(ciphertext)
+    def decrypt_and_hash(self, ct: bytes) -> bytes:
+        plaintext = self.cs.decrypt_with_ad(self.h, ct)
+        self.mix_hash(ct)
         return plaintext
 
     def split(self) -> tuple[CipherState, CipherState]:
