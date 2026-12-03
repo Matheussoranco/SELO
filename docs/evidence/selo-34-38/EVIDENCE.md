@@ -27,7 +27,7 @@
 - **Code Standards & Bug Fix (`#38`):**
   - `selo/net.py`: Shared `_open_response()` (closing connections on `BaseException`) and `_read_bounded()` across `request()`/`stream()`, replaced scheme switch with `_conn_builders`, and fixed the bug where `HttpClient._prepare_request()` ignored caller-supplied `timeout`.
   - `selo/crypto/noise.py`: Clarified internal locals and `_dh_operands()` lookup while preserving all existing public Noise keyword parameter names (`ck`, `ikm`, `n`, `k`, `ad`, `pt`, `ct`) and public attributes (`s`, `e`, `rs`, `re`, `h`, `ck`, `ss`, `idx`).
-  - `selo/policy.py`: Renamed `Hook`/`NullHook` to `PolicyHook`/`NullPolicyHook` with backwards-compatible aliases.
+  - `selo/policy.py`: Renamed `Hook`/`NullHook` to `PolicyHook`/`NullPolicyHook` with backwards-compatible aliases. The constructor keeps `(fn, name="")` and the plain `fn`/`name` attributes: an alias alone does not keep keyword callers working.
   - `selo/card.py` & `selo/__main__.py`: Shared `_jws_header()`, `_jsonrpc_interface()`, and single-source `COMMAND_SPECS` registry.
   - `selo/jcs.py`: Eliminated repeated `(ip + fp).lstrip("0")` via `raw_digits`, fixed the raw docstring `SyntaxWarning`, and kept direct list/dict `@_write` handlers without extra wrapper recursion frames so deep nesting (`400+` levels) remains intact.
 
@@ -36,7 +36,8 @@
 - **Baseline before changes (`d1ab3a2`):**
   - Command: `python -m unittest discover -s tests -t .`
   - Result: `Ran 203 tests in 85.200s — OK (skipped=1)` (1 skipped test is OS-specific).
-- **Validated code revision (`aac2e4b30fd06b3c1b7b30cd312f7b5c32191a6c`, merged with `origin/main` `6d488d5`; no code changes after this SHA):**
-  - Targeted regression + vector suite: `python -m unittest tests.test_standards_refactor tests.test_selo_vectors tests.test_crypto_vectors` → `Ran 24 tests in 0.117s — OK` (including `test_noise_keyword_argument_compatibility` covering keyword calls on `noise_hkdf`, `CipherState`, and `SymmetricState`).
-  - Full local suite (Windows Python 3.13, without optional `a2a-sdk` interop extra): `python -m unittest discover -s tests -t .` → `Ran 216 tests in 93.590s — OK (skipped=5)` (4 `a2a-sdk` interop skips + 1 POSIX permissions skip; CI matrix installs `.[interop]` across Ubuntu/Windows × Python 3.11/3.12).
-  - Public AST signature check across all modified `selo/` modules vs `origin/main`: zero breaking parameter renames or removals (only backwards-compatible optional additions `Ratchet.__init__(..., state=None)` and `Organization.load(..., verify_audit=False)`).
+- **Validated code revision (`77b5417fa899cc71400ec6f0ae6246958c06c7fb`, which contains `origin/main` `6d488d5`; no code changes after this SHA):**
+  - Full suite (Windows, with the `a2a-sdk` interop extra): `python -m unittest discover -s tests -t .` → `Ran 217 tests — OK (skipped=1)`.
+  - v0 suite: `python -m unittest discover -s tests/v0 -t .` → `Ran 104 tests — OK`.
+  - Earlier run of `aac2e4b` without the interop extra: 216 tests, 5 skipped (4 interop, 1 POSIX permissions).
+  - Public signature comparison against `origin/main` across `selo/`, following the `Hook`/`NullHook` aliases: the only differences are two optional additions, `Ratchet.__init__(..., state=None)` and `Organization.load(..., verify_audit=False)`. An earlier version of this line claimed no breaks while `Hook(fn=..., name=...)` raised `TypeError`; the comparison had not followed the aliases.
