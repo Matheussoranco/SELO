@@ -42,18 +42,25 @@ PATTERNS = {
 ONE_WAY = {"N"}
 
 
-def noise_hkdf(ck: bytes, ikm: bytes, n: int) -> tuple[bytes, ...]:
-    temp = hmac_sha256(ck, ikm)
-    out1 = hmac_sha256(temp, b"\x01")
-    out2 = hmac_sha256(temp, out1 + b"\x02")
-    if n == 2:
-        return out1, out2
-    return out1, out2, hmac_sha256(temp, out2 + b"\x03")
+def noise_hkdf(
+    chaining_key: bytes, input_key_material: bytes, num_outputs: int
+) -> tuple[bytes, ...]:
+    """HKDF especificada pelo Noise (secao 4.3): retorna 2 ou 3 chaves de 32 bytes."""
+    temp_key = hmac_sha256(chaining_key, input_key_material)
+    output1 = hmac_sha256(temp_key, b"\x01")
+    output2 = hmac_sha256(temp_key, output1 + b"\x02")
+    if num_outputs == 2:
+        return output1, output2
+    output3 = hmac_sha256(temp_key, output2 + b"\x03")
+    return output1, output2, output3
 
 
 class CipherState:
-    def __init__(self, k: bytes | None = None) -> None:
-        self.k, self.n = k, 0
+    """Estado de cifra Noise: chave simetrica (`k`) e contador de nonce (`n`)."""
+
+    def __init__(self, key: bytes | None = None) -> None:
+        self.k: bytes | None = key
+        self.n: int = 0
 
     def has_key(self) -> bool:
         return self.k is not None
@@ -63,22 +70,24 @@ class CipherState:
             raise SeloError("noise_nonce_exhausted")
         return b"\x00" * 4 + self.n.to_bytes(8, "little")
 
-    def encrypt_with_ad(self, ad: bytes, pt: bytes) -> bytes:
+    def encrypt_with_ad(self, associated_data: bytes, plaintext: bytes) -> bytes:
         if self.k is None:
-            return pt
-        ct = aead_seal(self.k, self._nonce(), ad, pt)
+            return plaintext
+        ciphertext = aead_seal(self.k, self._nonce(), associated_data, plaintext)
         self.n += 1
-        return ct
+        return ciphertext
 
-    def decrypt_with_ad(self, ad: bytes, ct: bytes) -> bytes:
+    def decrypt_with_ad(self, associated_data: bytes, ciphertext: bytes) -> bytes:
         if self.k is None:
-            return ct
-        pt = aead_open(self.k, self._nonce(), ad, ct)
+            return ciphertext
+        plaintext = aead_open(self.k, self._nonce(), associated_data, ciphertext)
         self.n += 1
-        return pt
+        return plaintext
 
 
 class SymmetricState:
+    """Estado simetrico Noise: hash de transcricao (`h`), chave de cadeia (`ck`) e cifra (`cs`)."""
+
     def __init__(self, protocol_name: bytes) -> None:
         self.h = (
             protocol_name.ljust(HASHLEN, b"\x00")
@@ -88,30 +97,33 @@ class SymmetricState:
         self.ck = self.h
         self.cs = CipherState()
 
-    def mix_key(self, ikm: bytes) -> None:
-        self.ck, temp_k = noise_hkdf(self.ck, ikm, 2)
-        self.cs = CipherState(temp_k[:32])
+    def mix_key(self, input_key_material: bytes) -> None:
+        self.ck, temp_key = noise_hkdf(self.ck, input_key_material, 2)
+        self.cs = CipherState(temp_key[:32])
 
     def mix_hash(self, data: bytes) -> None:
         self.h = sha256(self.h, data)
 
-    def encrypt_and_hash(self, pt: bytes) -> bytes:
-        ct = self.cs.encrypt_with_ad(self.h, pt)
-        self.mix_hash(ct)
-        return ct
+    def encrypt_and_hash(self, plaintext: bytes) -> bytes:
+        ciphertext = self.cs.encrypt_with_ad(self.h, plaintext)
+        self.mix_hash(ciphertext)
+        return ciphertext
 
-    def decrypt_and_hash(self, ct: bytes) -> bytes:
-        pt = self.cs.decrypt_with_ad(self.h, ct)
-        self.mix_hash(ct)
-        return pt
+    def decrypt_and_hash(self, ciphertext: bytes) -> bytes:
+        plaintext = self.cs.decrypt_with_ad(self.h, ciphertext)
+        self.mix_hash(ciphertext)
+        return plaintext
 
     def split(self) -> tuple[CipherState, CipherState]:
-        k1, k2 = noise_hkdf(self.ck, b"", 2)
-        return CipherState(k1[:32]), CipherState(k2[:32])
+        key1, key2 = noise_hkdf(self.ck, b"", 2)
+        return CipherState(key1[:32]), CipherState(key2[:32])
 
 
 class HandshakeState:
-    """Maquina de estados do handshake. `e` pode ser fixado (vetores de teste)."""
+    """Maquina de estados do handshake Noise (`s`/`e` locais, `rs`/`re` remotos).
+
+    `e` pode ser fixado apenas para vetores de teste deterministicos.
+    """
 
     def __init__(
         self,
@@ -125,110 +137,124 @@ class HandshakeState:
     ) -> None:
         if pattern not in PATTERNS:
             raise SeloError("noise_pattern", pattern)
-        self.pattern, self.initiator = pattern, initiator
+        self.pattern = pattern
+        self.initiator = initiator
         self.name = f"Noise_{pattern}_25519_ChaChaPoly_SHA256".encode()
-        self.ss = SymmetricState(self.name)
+        self.symmetric_state = SymmetricState(self.name)
+        self.ss = self.symmetric_state  # compatibilidade com nomenclatura Noise
         self.s, self.e, self.rs, self.re = s, e, rs, re
-        self._preset_e = e
-        self.ss.mix_hash(prologue)
-        pre_i, pre_r, self.messages = PATTERNS[pattern]
-        for owner_is_initiator, tokens in ((True, pre_i), (False, pre_r)):
-            for t in tokens:
-                local = owner_is_initiator == initiator
-                if t == "s":
-                    key = x25519_pub(self.s) if local else self.rs
-                elif t == "e":
-                    key = x25519_pub(self.e) if local else self.re
-                else:
-                    raise SeloError("noise_pattern", t)
-                if key is None:
-                    raise SeloError("noise_missing_key", f"pre-mensagem {t}")
-                self.ss.mix_hash(key)
-        self.idx = 0
+        self._preset_ephemeral = e
+        self.symmetric_state.mix_hash(prologue)
+        pre_initiator, pre_responder, self.messages = PATTERNS[pattern]
+        self._mix_pre_messages(pre_initiator, pre_responder)
+        self.message_index = 0
         self.result: tuple[CipherState, CipherState] | None = None
+
+    def _mix_pre_messages(
+        self, pre_initiator: list[str], pre_responder: list[str]
+    ) -> None:
+        for owner_is_initiator, tokens in (
+            (True, pre_initiator),
+            (False, pre_responder),
+        ):
+            for token in tokens:
+                is_local = owner_is_initiator == self.initiator
+                if token == "s":
+                    key = x25519_pub(self.s) if is_local else self.rs
+                elif token == "e":
+                    key = x25519_pub(self.e) if is_local else self.re
+                else:
+                    raise SeloError("noise_pattern", token)
+                if key is None:
+                    raise SeloError("noise_missing_key", f"pre-mensagem {token}")
+                self.symmetric_state.mix_hash(key)
 
     @property
     def h(self) -> bytes:
-        return self.ss.h
+        return self.symmetric_state.h
 
     @property
     def ck(self) -> bytes:
-        return self.ss.ck
+        return self.symmetric_state.ck
+
+    @property
+    def idx(self) -> int:
+        return self.message_index
 
     def my_turn(self) -> bool:
-        return (self.idx % 2 == 0) == self.initiator
+        return (self.message_index % 2 == 0) == self.initiator
 
     def finished(self) -> bool:
-        return self.idx >= len(self.messages)
+        return self.message_index >= len(self.messages)
+
+    def _dh_operands(
+        self, token: str
+    ) -> tuple[x25519.X25519PrivateKey | None, bytes | None]:
+        pairs: dict[str, tuple[x25519.X25519PrivateKey | None, bytes | None]] = {
+            TOKEN_EE: (self.e, self.re),
+            TOKEN_SS: (self.s, self.rs),
+            TOKEN_ES: (self.e, self.rs) if self.initiator else (self.s, self.re),
+            TOKEN_SE: (self.s, self.re) if self.initiator else (self.e, self.rs),
+        }
+        if token not in pairs:
+            raise SeloError("noise_pattern", token)
+        return pairs[token]
 
     def _dh(self, token: str) -> bytes:
-            if token == TOKEN_EE:
-                return x25519_dh(self.e, self.re)
-            if token == TOKEN_SS:
-                return x25519_dh(self.s, self.rs)
-            if token == TOKEN_ES:
-                return (
-                    x25519_dh(self.e, self.rs)
-                    if self.initiator
-                    else x25519_dh(self.s, self.re)
-                )
-            if token == TOKEN_SE:
-                return (
-                    x25519_dh(self.s, self.re)
-                    if self.initiator
-                    else x25519_dh(self.e, self.rs)
-                )
-            raise SeloError("noise_pattern", token)
+        local_key, remote_key = self._dh_operands(token)
+        return x25519_dh(local_key, remote_key)
 
     def _maybe_split(self) -> None:
-        self.idx += 1
+        self.message_index += 1
         if self.finished():
-            self.result = self.ss.split()
+            self.result = self.symmetric_state.split()
 
     def write_message(self, payload: bytes = b"") -> bytes:
         if self.finished() or not self.my_turn():
             raise SeloError("noise_state", "nao e a vez de escrever")
-        out = bytearray()
-        for t in self.messages[self.idx]:
-            if t == "e":
-                if self.e is None or self._preset_e is None:
+        output = bytearray()
+        for token in self.messages[self.message_index]:
+            if token == "e":
+                if self.e is None or self._preset_ephemeral is None:
                     self.e = x25519_generate()
-                self._preset_e = None
-                pub = x25519_pub(self.e)
-                out += pub
-                self.ss.mix_hash(pub)
-            elif t == "s":
-                out += self.ss.encrypt_and_hash(x25519_pub(self.s))
+                self._preset_ephemeral = None
+                ephemeral_pub = x25519_pub(self.e)
+                output += ephemeral_pub
+                self.symmetric_state.mix_hash(ephemeral_pub)
+            elif token == "s":
+                output += self.symmetric_state.encrypt_and_hash(x25519_pub(self.s))
             else:
-                self.ss.mix_key(self._dh(t))
-        out += self.ss.encrypt_and_hash(payload)
-        if len(out) > MAX_MESSAGE:
+                self.symmetric_state.mix_key(self._dh(token))
+        output += self.symmetric_state.encrypt_and_hash(payload)
+        if len(output) > MAX_MESSAGE:
             raise SeloError("noise_too_large")
         self._maybe_split()
-        return bytes(out)
+        return bytes(output)
 
     def read_message(self, message: bytes) -> bytes:
         if self.finished() or self.my_turn():
             raise SeloError("noise_state", "nao e a vez de ler")
         if len(message) > MAX_MESSAGE:
             raise SeloError("noise_too_large")
-        pos = 0
-        for t in self.messages[self.idx]:
-            if t == "e":
-                if len(message) < pos + DHLEN:
+        offset = 0
+        for token in self.messages[self.message_index]:
+            if token == "e":
+                if len(message) < offset + DHLEN:
                     raise SeloError("noise_short")
-                self.re = message[pos : pos + DHLEN]
-                pos += DHLEN
-                self.ss.mix_hash(self.re)
-            elif t == "s":
-                n = DHLEN + (16 if self.ss.cs.has_key() else 0)
-                if len(message) < pos + n:
+                self.re = message[offset : offset + DHLEN]
+                offset += DHLEN
+                self.symmetric_state.mix_hash(self.re)
+            elif token == "s":
+                chunk_len = DHLEN + (16 if self.symmetric_state.cs.has_key() else 0)
+                if len(message) < offset + chunk_len:
                     raise SeloError("noise_short")
-                self.rs = self.ss.decrypt_and_hash(message[pos : pos + n])
-                pos += n
+                self.rs = self.symmetric_state.decrypt_and_hash(
+                    message[offset : offset + chunk_len]
+                )
+                offset += chunk_len
             else:
-                self.ss.mix_key(self._dh(t))
-        payload = self.ss.decrypt_and_hash(message[pos:])
+                self.symmetric_state.mix_key(self._dh(token))
+        payload = self.symmetric_state.decrypt_and_hash(message[offset:])
         self._maybe_split()
         return payload
 
@@ -236,8 +262,8 @@ class HandshakeState:
         """(envio, recebimento) deste lado, apos o fim do handshake."""
         if self.result is None:
             raise SeloError("noise_state", "handshake incompleto")
-        c1, c2 = self.result
-        return (c1, c2) if self.initiator else (c2, c1)
+        send_cipher, recv_cipher = self.result
+        return (send_cipher, recv_cipher) if self.initiator else (recv_cipher, send_cipher)
 
 
 def one_way(pattern: str) -> bool:

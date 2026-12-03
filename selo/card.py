@@ -21,6 +21,10 @@ DEFAULT_VALIDITY = 24 * 3600
 MAX_LIFETIME = 7 * 24 * 3600
 DEFAULT_MAX_CARD_AGE = 24 * 3600
 WELL_KNOWN = "/.well-known/agent-card.json"
+PROTOCOL_BINDING = "JSONRPC"
+PROTOCOL_VERSION = "1.0"
+JWS_ALG = "EdDSA"
+JWS_TYP = "JOSE"
 ENDPOINTS = {
     "envelope": "/selo/v1/envelope",
     "session": "/selo/v1/session",
@@ -30,6 +34,20 @@ ENDPOINTS = {
 
 def normalize_base(url: str) -> str:
     return url.rstrip("/")
+
+
+def _jws_header(agent_id: str, seq: int) -> dict[str, str]:
+    """Cabecalho JWS protegido canonico compartilhado entre emissao e verificacao."""
+    return {"alg": JWS_ALG, "kid": f"{agent_id}#{seq}", "typ": JWS_TYP}
+
+
+def _jsonrpc_interface(url: str) -> dict[str, str]:
+    """Entrada padrao de `supportedInterfaces` para o binding JSON-RPC A2A 1.0."""
+    return {
+        "url": url,
+        "protocolBinding": PROTOCOL_BINDING,
+        "protocolVersion": PROTOCOL_VERSION,
+    }
 
 
 def _signing_input(protected: str, card: dict[str, Any]) -> bytes:
@@ -66,9 +84,7 @@ def build_card(
         "name": name,
         "description": description or f"Agente SELO {name}",
         "version": version,
-        "supportedInterfaces": [
-            {"url": base, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
-        ],
+        "supportedInterfaces": [_jsonrpc_interface(base)],
         "capabilities": {
             "streaming": True,
             "pushNotifications": True,
@@ -93,12 +109,7 @@ def build_card(
             }
         ],
     }
-    header = {
-        "alg": "EdDSA",
-        "kid": f"{identity.agent_id}#{identity.seq}",
-        "typ": "JOSE",
-    }
-    protected = b64u(jcs.canonicalize(header))
+    protected = b64u(jcs.canonicalize(_jws_header(identity.agent_id, identity.seq)))
     sig = identity.sig_key.sign(_signing_input(protected, card))
     card["signatures"] = [{"protected": protected, "signature": b64u(sig)}]
     return card
@@ -176,7 +187,7 @@ def verify_card(
         header = jcs_load(unb64u(sig["protected"]))
     except (KeyError, ValueError, TypeError):
         raise SeloError("bad_signature", "cabecalho JWS") from None
-    if header != {"alg": "EdDSA", "kid": f"{st.agent_id}#{st.seq}", "typ": "JOSE"}:
+    if header != _jws_header(st.agent_id, st.seq):
         raise SeloError("bad_signature", "cabecalho JWS inesperado")
     if not ed25519_verify(
         st.current.sig_pub,
@@ -206,9 +217,7 @@ def local_view(card: dict[str, Any], local_url: str) -> dict[str, Any]:
     A assinatura original deixa de valer depois da troca, entao e removida; o sidecar marca
     `params.verified_by_sidecar`."""
     view = copy.deepcopy(card)
-    view["supportedInterfaces"] = [
-        {"url": local_url, "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
-    ]
+    view["supportedInterfaces"] = [_jsonrpc_interface(local_url)]
     view.pop("signatures", None)
     selo_params(view)["verified_by_sidecar"] = True
     return view
