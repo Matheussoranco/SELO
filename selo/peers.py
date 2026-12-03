@@ -68,13 +68,18 @@ class PeerDirectory:
         self.max_card_age = max_card_age
         self._cache: dict[str, tuple[dict[str, Any], float]] = {}
         self._lock = threading.Lock()
-        # Carrega pins pre-configurados (trust.pins) no store
-        if preconfigured_pins:
-            for agent_id, pin_data in preconfigured_pins.items():
-                seq = int(pin_data.get("seq", 0))
-                hash_val = pin_data.get("hash", "")
-                if seq > 0 and hash_val:
-                    self.store.set_pin(agent_id, seq, hash_val)
+        self._load_preconfigured_pins(preconfigured_pins)
+
+    def _load_preconfigured_pins(
+        self, preconfigured_pins: dict[str, dict[str, Any]] | None
+    ) -> None:
+        if not preconfigured_pins:
+            return
+        for agent_id, pin_data in preconfigured_pins.items():
+            seq = int(pin_data.get("seq", 0))
+            hash_val = pin_data.get("hash", "")
+            if seq > 0 and hash_val:
+                self.store.set_pin(agent_id, seq, hash_val)
 
     def _verify(
         self, card: dict[str, Any], url: str, expected_id: str | None
@@ -139,8 +144,8 @@ class PeerDirectory:
                 max_card_age=self.max_card_age,
                 expected_id=sender_id,
             )
-            if info.kel.seq != sender_seq:
+            if info.seq != sender_seq:
                 return None
-            return info.kel.current.sig_pub
+            return info.sig_pub
         except SeloError:
             return None

@@ -16,8 +16,66 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 from .errors import SeloError
+
+
+def _add_config_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", required=True)
+
+
+def _add_init_args(parser: argparse.ArgumentParser) -> None:
+    _add_config_arg(parser)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--agent-url", required=True)
+    parser.add_argument("--state-dir")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--url", help="URL publica anunciada no Card")
+    parser.add_argument("--tls-cert")
+    parser.add_argument("--tls-key")
+    parser.add_argument(
+        "--local-mode", default="auto", choices=["auto", "pipe", "unix", "http"]
+    )
+    parser.add_argument(
+        "--keystore",
+        default="auto",
+        choices=["auto", "dpapi", "keychain", "secret-service", "file"],
+    )
+    parser.add_argument("--force", action="store_true")
+
+
+def _add_send_args(parser: argparse.ArgumentParser) -> None:
+    _add_config_arg(parser)
+    parser.add_argument("--peer", required=True)
+    parser.add_argument("--text", required=True)
+
+
+def _local_client(config_path: str) -> Any:
+    from .config import load
+    from .local import LocalClient
+
+    return LocalClient(load(config_path)["state_dir"])
+
+
+def _run_identity_mutation(config_path: str, action: Callable[[Any], None]) -> int:
+    sc = _sidecar_offline(config_path)
+    try:
+        action(sc)
+        print(
+            json.dumps(
+                {
+                    "agent_id": sc.identity.agent_id,
+                    "kel_len": len(sc.identity.kel),
+                }
+            )
+        )
+    finally:
+        sc.store.close()
+    return 0
 
 
 def _cmd_init(a: argparse.Namespace) -> int:
@@ -52,44 +110,15 @@ def _cmd_sidecar(a: argparse.Namespace) -> int:
 
 
 def _cmd_rotate(a: argparse.Namespace) -> int:
-    sc = _sidecar_offline(a.config)
-    try:
-        sc.rotate_keys()
-        print(
-            json.dumps(
-                {
-                    "agent_id": sc.identity.agent_id,
-                    "kel_len": len(sc.identity.kel),
-                }
-            )
-        )
-    finally:
-        sc.store.close()
-    return 0
+    return _run_identity_mutation(a.config, lambda sc: sc.rotate_keys())
 
 
 def _cmd_revoke(a: argparse.Namespace) -> int:
-    sc = _sidecar_offline(a.config)
-    try:
-        sc.revoke_identity()
-        print(
-            json.dumps(
-                {
-                    "agent_id": sc.identity.agent_id,
-                    "kel_len": len(sc.identity.kel),
-                }
-            )
-        )
-    finally:
-        sc.store.close()
-    return 0
+    return _run_identity_mutation(a.config, lambda sc: sc.revoke_identity())
 
 
 def _cmd_send(a: argparse.Namespace) -> int:
-    from .config import load
-    from .local import LocalClient
-
-    client = LocalClient(load(a.config)["state_dir"])
+    client = _local_client(a.config)
     rpc = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -107,10 +136,7 @@ def _cmd_send(a: argparse.Namespace) -> int:
 
 
 def _cmd_whoami(a: argparse.Namespace) -> int:
-    from .config import load
-    from .local import LocalClient
-
-    client = LocalClient(load(a.config)["state_dir"])
+    client = _local_client(a.config)
     print(json.dumps(client.whoami(), indent=2))
     return 0
 
@@ -121,22 +147,41 @@ def _cmd_org(a: argparse.Namespace) -> int:
     return run_cli(a)
 
 
-def _sidecar_offline(path: str):
+def _sidecar_offline(path: str) -> Any:
     from .config import load
     from .sidecar import Sidecar
 
     return Sidecar(load(path))
 
 
-# Dispatch table: command -> handler function
-COMMANDS: dict[str, tuple[callable, str]] = {
-    "init": (_cmd_init, "init parser"),
-    "sidecar": (_cmd_sidecar, "sidecar parser"),
-    "rotate": (_cmd_rotate, "rotate parser"),
-    "revoke": (_cmd_revoke, "revoke parser"),
-    "send": (_cmd_send, "send parser"),
-    "whoami": (_cmd_whoami, "whoami parser"),
-    "org": (_cmd_org, "org parser"),
+@dataclass(frozen=True)
+class CommandSpec:
+    """Definicao unica de um subcomando da CLI (parser + handler)."""
+
+    name: str
+    handler: Callable[[argparse.Namespace], int]
+    configure_parser: Callable[[argparse.ArgumentParser], None] | None = None
+    register_subparser: Callable[[Any], None] | None = None
+
+
+def _register_org(subparsers: Any) -> None:
+    from .org import add_cli as add_org_cli
+
+    add_org_cli(subparsers)
+
+
+COMMAND_SPECS: tuple[CommandSpec, ...] = (
+    CommandSpec("init", _cmd_init, configure_parser=_add_init_args),
+    CommandSpec("sidecar", _cmd_sidecar, configure_parser=_add_config_arg),
+    CommandSpec("rotate", _cmd_rotate, configure_parser=_add_config_arg),
+    CommandSpec("revoke", _cmd_revoke, configure_parser=_add_config_arg),
+    CommandSpec("send", _cmd_send, configure_parser=_add_send_args),
+    CommandSpec("whoami", _cmd_whoami, configure_parser=_add_config_arg),
+    CommandSpec("org", _cmd_org, register_subparser=_register_org),
+)
+
+COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
+    spec.name: spec.handler for spec in COMMAND_SPECS
 }
 
 
@@ -145,52 +190,21 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="selo", description="SELO: A2A cifrado de ponta a ponta"
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
-
-    # init
-    p = sub.add_parser("init")
-    p.add_argument("--config", required=True)
-    p.add_argument("--name", required=True)
-    p.add_argument("--agent-url", required=True)
-    p.add_argument("--state-dir")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=0)
-    p.add_argument("--url", help="URL publica anunciada no Card")
-    p.add_argument("--tls-cert")
-    p.add_argument("--tls-key")
-    p.add_argument(
-        "--local-mode", default="auto", choices=["auto", "pipe", "unix", "http"]
-    )
-    p.add_argument(
-        "--keystore",
-        default="auto",
-        choices=["auto", "dpapi", "keychain", "secret-service", "file"],
-    )
-    p.add_argument("--force", action="store_true")
-
-    # sidecar, rotate, revoke, whoami
-    for name in ("sidecar", "rotate", "revoke", "whoami"):
-        q = sub.add_parser(name)
-        q.add_argument("--config", required=True)
-
-    # send
-    q = sub.add_parser("send")
-    q.add_argument("--config", required=True)
-    q.add_argument("--peer", required=True)
-    q.add_argument("--text", required=True)
-
-    # org
-    from .org import add_cli as add_org_cli
-
-    add_org_cli(sub)
-
+    for spec in COMMAND_SPECS:
+        if spec.register_subparser is not None:
+            spec.register_subparser(sub)
+        else:
+            parser = sub.add_parser(spec.name)
+            if spec.configure_parser is not None:
+                spec.configure_parser(parser)
     return ap
 
 
-def main(argv=None) -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     a = ap.parse_args(argv)
 
-    handler, _ = COMMANDS.get(a.cmd, (None, ""))
+    handler = COMMANDS.get(a.cmd)
     if handler is None:
         ap.error(f"comando desconhecido: {a.cmd}")
 

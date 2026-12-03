@@ -22,6 +22,8 @@ import os
 import shutil
 import subprocess
 import sys
+from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
@@ -31,14 +33,28 @@ from .errors import SeloError
 SERVICE = "selo"
 
 
-class KeyStore:
+class KeyStore(ABC):
     name = "abstract"
 
+    @abstractmethod
     def load(self, key: str) -> bytes | None:
         raise NotImplementedError
 
+    @abstractmethod
     def store(self, key: str, data: bytes) -> None:
         raise NotImplementedError
+
+
+def _run_cli(
+    cmd: list[str], *, input_text: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _write_private(path: str, data: bytes) -> None:
@@ -147,7 +163,7 @@ class KeychainKeyStore(KeyStore):
         self.prefix = account_prefix
 
     def load(self, key: str) -> bytes | None:
-        r = subprocess.run(
+        r = _run_cli(
             [
                 "security",
                 "find-generic-password",
@@ -156,15 +172,12 @@ class KeychainKeyStore(KeyStore):
                 "-s",
                 SERVICE,
                 "-w",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+            ]
         )
         return bytes.fromhex(r.stdout.strip()) if r.returncode == 0 else None
 
     def store(self, key: str, data: bytes) -> None:
-        r = subprocess.run(
+        r = _run_cli(
             [
                 "security",
                 "add-generic-password",
@@ -175,10 +188,7 @@ class KeychainKeyStore(KeyStore):
                 SERVICE,
                 "-w",
                 data.hex(),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+            ]
         )
         if r.returncode != 0:
             raise SeloError("keystore_error", r.stderr.strip())
@@ -193,7 +203,7 @@ class SecretServiceKeyStore(KeyStore):
         self.prefix = account_prefix
 
     def load(self, key: str) -> bytes | None:
-        r = subprocess.run(
+        r = _run_cli(
             [
                 "secret-tool",
                 "lookup",
@@ -201,10 +211,7 @@ class SecretServiceKeyStore(KeyStore):
                 SERVICE,
                 "account",
                 f"{self.prefix}/{key}",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
+            ]
         )
         return (
             bytes.fromhex(r.stdout.strip())
@@ -213,7 +220,7 @@ class SecretServiceKeyStore(KeyStore):
         )
 
     def store(self, key: str, data: bytes) -> None:
-        r = subprocess.run(
+        r = _run_cli(
             [
                 "secret-tool",
                 "store",
@@ -224,10 +231,7 @@ class SecretServiceKeyStore(KeyStore):
                 "account",
                 f"{self.prefix}/{key}",
             ],
-            input=data.hex(),
-            capture_output=True,
-            text=True,
-            check=False,
+            input_text=data.hex(),
         )
         if r.returncode != 0:
             raise SeloError("keystore_error", r.stderr.strip())
@@ -305,28 +309,31 @@ def _interactive() -> bool:
     return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
 
 
+def _detect_default_backend() -> str:
+    if sys.platform == "win32":
+        return "dpapi"
+    if sys.platform == "darwin":
+        return "keychain"
+    if shutil.which("secret-tool"):
+        return "secret-service"
+    raise SeloError(
+        "keystore_unavailable",
+        'nenhum cofre do sistema encontrado; use keystore.backend = "file"',
+    )
+
+
+_BACKEND_FACTORIES: dict[str, Callable[[str, str], KeyStore]] = {
+    "dpapi": lambda key_dir, _account: DpapiKeyStore(key_dir),
+    "keychain": lambda _key_dir, account: KeychainKeyStore(account),
+    "secret-service": lambda _key_dir, account: SecretServiceKeyStore(account),
+    "file": lambda key_dir, _account: FileKeyStore(key_dir),
+    "memory": lambda _key_dir, _account: MemoryKeyStore(),
+}
+
+
 def open_keystore(backend: str, state_dir: str, account: str) -> KeyStore:
-    key_dir = os.path.join(state_dir, "keys")
-    if backend == "auto":
-        if sys.platform == "win32":
-            backend = "dpapi"
-        elif sys.platform == "darwin":
-            backend = "keychain"
-        elif shutil.which("secret-tool"):
-            backend = "secret-service"
-        else:
-            raise SeloError(
-                "keystore_unavailable",
-                'nenhum cofre do sistema encontrado; use keystore.backend = "file"',
-            )
-    if backend == "dpapi":
-        return DpapiKeyStore(key_dir)
-    if backend == "keychain":
-        return KeychainKeyStore(account)
-    if backend == "secret-service":
-        return SecretServiceKeyStore(account)
-    if backend == "file":
-        return FileKeyStore(key_dir)
-    if backend == "memory":
-        return MemoryKeyStore()
-    raise SeloError("keystore_unavailable", f"backend desconhecido: {backend}")
+    resolved = _detect_default_backend() if backend == "auto" else backend
+    factory = _BACKEND_FACTORIES.get(resolved)
+    if factory is None:
+        raise SeloError("keystore_unavailable", f"backend desconhecido: {resolved}")
+    return factory(os.path.join(state_dir, "keys"), account)

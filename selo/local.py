@@ -139,6 +139,28 @@ class LocalServer:
                 continue  # cliente sem a chave: ignorado
             threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
 
+    def _dispatch_frame(self, conn: Any, frame: dict[str, Any]) -> None:
+        op = frame.get("op")
+        if op == "call":
+            conn.send_bytes(
+                json.dumps({"rpc": self.api.call(frame["peer"], frame["rpc"])}).encode()
+            )
+            return
+        if op == "stream":
+            for ev in self.api.stream(frame["peer"], frame["rpc"]):
+                conn.send_bytes(json.dumps({"event": ev}).encode())
+            conn.send_bytes(b'{"end": true}')
+            return
+        if op == "card":
+            conn.send_bytes(
+                json.dumps({"card": self.api.peer_card(frame["peer"], None)}).encode()
+            )
+            return
+        if op == "whoami":
+            conn.send_bytes(json.dumps({"whoami": self.api.whoami()}).encode())
+            return
+        raise SeloError("bad_request", f"op desconhecida: {op!r}")
+
     def _serve_conn(self, conn: Any) -> None:
         try:
             while True:
@@ -150,29 +172,7 @@ class LocalServer:
                     frame = json.loads(raw)
                     if not isinstance(frame, dict):
                         raise SeloError("bad_request", "quadro nao e objeto")
-                    op = frame.get("op")
-                    if op == "call":
-                        conn.send_bytes(
-                            json.dumps(
-                                {"rpc": self.api.call(frame["peer"], frame["rpc"])}
-                            ).encode()
-                        )
-                    elif op == "stream":
-                        for ev in self.api.stream(frame["peer"], frame["rpc"]):
-                            conn.send_bytes(json.dumps({"event": ev}).encode())
-                        conn.send_bytes(b'{"end": true}')
-                    elif op == "card":
-                        conn.send_bytes(
-                            json.dumps(
-                                {"card": self.api.peer_card(frame["peer"], None)}
-                            ).encode()
-                        )
-                    elif op == "whoami":
-                        conn.send_bytes(
-                            json.dumps({"whoami": self.api.whoami()}).encode()
-                        )
-                    else:
-                        raise SeloError("bad_request", f"op desconhecida: {op!r}")
+                    self._dispatch_frame(conn, frame)
                 except SeloError as e:
                     conn.send_bytes(json.dumps(_frames_error(e)).encode())
                 except (KeyError, ValueError, TypeError):
@@ -190,42 +190,53 @@ class LocalServer:
         got = req.headers.get("authorization", "")
         return hmac.compare_digest(got.encode(), f"Bearer {self._token}".encode())
 
-    def _handle_http(self, req: Request) -> Response:
-            if not self._authorized(req):
-                return Response(401, {"error": "unauthorized"})
-            parts = req.path.split("/")
-            if len(parts) >= 3 and parts[1] == "peers":
-                peer = urllib.parse.unquote(parts[2])
-                rest = "/" + "/".join(parts[3:])
-                local_url = f"{self.info['url']}/peers/{parts[2]}"
-                if req.method == "GET" and rest == WELL_KNOWN:
-                    try:
-                        return Response(200, self.api.peer_card(peer, local_url))
-                    except SeloError as e:
-                        return Response(502, {"error": e.code})
-                if req.method == "POST" and rest in ("/", ""):
-                    try:
-                        rpc = req.json()
-                    except SeloError:
-                        return Response(
-                            200,
-                            {
-                                "jsonrpc": "2.0",
-                                "id": None,
-                                "error": {"code": -32700, "message": "parse error"},
-                            },
-                        )
-                    from .channel import is_streaming
+    def _parse_peer_route(self, path: str) -> tuple[str, str, str] | None:
+        parts = path.split("/")
+        if len(parts) < 3 or parts[1] != "peers":
+            return None
+        peer = urllib.parse.unquote(parts[2])
+        rest = "/" + "/".join(parts[3:])
+        local_url = f"{self.info['url']}/peers/{parts[2]}"
+        return peer, rest, local_url
 
-                    if isinstance(rpc, dict) and is_streaming(str(rpc.get("method"))):
-                        events = self.api.stream(peer, rpc)
-                        return Response(
-                            200,
-                            content_type="text/event-stream",
-                            stream=(sse_event(json.dumps(ev)) for ev in events),
-                        )
-                    return Response(200, self.api.call(peer, rpc))
+    def _handle_http_rpc(self, peer: str, req: Request) -> Response:
+        try:
+            rpc = req.json()
+        except SeloError:
+            return Response(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "parse error"},
+                },
+            )
+        from .channel import is_streaming
+
+        if isinstance(rpc, dict) and is_streaming(str(rpc.get("method"))):
+            events = self.api.stream(peer, rpc)
+            return Response(
+                200,
+                content_type="text/event-stream",
+                stream=(sse_event(json.dumps(ev)) for ev in events),
+            )
+        return Response(200, self.api.call(peer, rpc))
+
+    def _handle_http(self, req: Request) -> Response:
+        if not self._authorized(req):
+            return Response(401, {"error": "unauthorized"})
+        route = self._parse_peer_route(req.path)
+        if route is None:
             return Response(404, {"error": "not_found"})
+        peer, rest, local_url = route
+        if req.method == "GET" and rest == WELL_KNOWN:
+            try:
+                return Response(200, self.api.peer_card(peer, local_url))
+            except SeloError as e:
+                return Response(502, {"error": e.code})
+        if req.method == "POST" and rest in ("/", ""):
+            return self._handle_http_rpc(peer, req)
+        return Response(404, {"error": "not_found"})
 
 
 class LocalClient:
@@ -268,17 +279,25 @@ class LocalClient:
             raise SeloError(err.get("message", "error"), str(err.get("data", "")))
         return reply
 
+    def _peer_url(self, peer: str, suffix: str = "/") -> str:
+        return f"{self.info['url']}/peers/{urllib.parse.quote(peer, safe='')}{suffix}"
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._token}"}
+
+    def _http_json(
+        self, method: str, peer: str, suffix: str, body: Any = None
+    ) -> Any:
+        status, reply = self._http.json(
+            method, self._peer_url(peer, suffix), body, self._auth_headers()
+        )
+        if status != 200:
+            raise SeloError((reply or {}).get("error", "local_error"))
+        return reply
+
     def call(self, peer: str, rpc: dict[str, Any]) -> dict[str, Any]:
         if self.mode == "http":
-            status, body = self._http.json(
-                "POST",
-                f"{self.info['url']}/peers/{urllib.parse.quote(peer, safe='')}/",
-                rpc,
-                {"Authorization": f"Bearer {self._token}"},
-            )
-            if status != 200:
-                raise SeloError((body or {}).get("error", "local_error"))
-            return body
+            return self._http_json("POST", peer, "/", rpc)
         return self._check(self._roundtrip({"op": "call", "peer": peer, "rpc": rpc}))[
             "rpc"
         ]
@@ -286,10 +305,7 @@ class LocalClient:
     def stream(self, peer: str, rpc: dict[str, Any]) -> Iterator[dict[str, Any]]:
         if self.mode == "http":
             r = self._http.stream(
-                "POST",
-                f"{self.info['url']}/peers/{urllib.parse.quote(peer, safe='')}/",
-                rpc,
-                {"Authorization": f"Bearer {self._token}"},
+                "POST", self._peer_url(peer, "/"), rpc, self._auth_headers()
             )
             if not r.is_sse:
                 body = json.loads(r.read_all() or b"null")
@@ -313,21 +329,15 @@ class LocalClient:
 
     def card(self, peer: str) -> dict[str, Any]:
         if self.mode == "http":
-            status, body = self._http.json(
-                "GET",
-                f"{self.info['url']}/peers/{urllib.parse.quote(peer, safe='')}{WELL_KNOWN}",
-                None,
-                {"Authorization": f"Bearer {self._token}"},
-            )
-            if status != 200:
-                raise SeloError((body or {}).get("error", "local_error"))
-            return body
+            return self._http_json("GET", peer, WELL_KNOWN)
         return self._check(self._roundtrip({"op": "card", "peer": peer}))["card"]
 
     def whoami(self) -> dict[str, Any]:
-            if self.mode == "http":
-                raise SeloError("not_supported", "whoami nao disponivel no modo HTTP; use pipe/unix")
-            return self._check(self._roundtrip({"op": "whoami"}))["whoami"]
+        if self.mode == "http":
+            raise SeloError(
+                "not_supported", "whoami nao disponivel no modo HTTP; use pipe/unix"
+            )
+        return self._check(self._roundtrip({"op": "whoami"}))["whoami"]
 
 
 Callback = Callable[..., Any]

@@ -1,4 +1,4 @@
-"""JSON Canonicalization Scheme (RFC 8785).
+r"""JSON Canonicalization Scheme (RFC 8785).
 
 `canonicalize(obj)` devolve os bytes UTF-8 canonicos de um valor JSON do Python (dict, list,
 str, int, float, bool, None). Regras da RFC:
@@ -68,14 +68,14 @@ def _(v: float, out: list) -> None:
 
 @_write.register(dict)
 def _(v: dict, out: list) -> None:
-    items = []
+    keys = []
     for k in v:
         if not isinstance(k, str):
             raise SeloError("bad_json", "chave de objeto nao e string")
-        items.append(k)
-    items.sort(key=lambda k: k.encode("utf-16-be", "surrogatepass"))
+        keys.append(k)
+    keys.sort(key=lambda k: k.encode("utf-16-be", "surrogatepass"))
     out.append("{")
-    for i, k in enumerate(items):
+    for i, k in enumerate(keys):
         if i:
             out.append(",")
         out.append(_string(k))
@@ -129,9 +129,10 @@ def number(x: float) -> str:
         ip, fp = mant.split(".")
     else:
         ip, fp = mant, ""
-    digits = (ip + fp).lstrip("0")
+    raw_digits = ip + fp
+    digits = raw_digits.lstrip("0")
     # posicao do ponto decimal relativa ao inicio de `digits`: valor = 0.d1d2... * 10^n
-    lead_zeros = len(ip + fp) - len((ip + fp).lstrip("0"))
+    lead_zeros = len(raw_digits) - len(digits)
     n = len(ip) - lead_zeros + e10
     digits = digits.rstrip("0")
     k = len(digits)

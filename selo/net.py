@@ -41,6 +41,13 @@ def check_url(url: str) -> urllib.parse.SplitResult:
     return u
 
 
+def _read_bounded(resp: http.client.HTTPResponse) -> bytes:
+    raw = resp.read(MAX_BODY + 1)
+    if len(raw) > MAX_BODY:
+        raise SeloError("body_too_large")
+    return raw
+
+
 class HttpClient:
     def __init__(self, ca_file: str | None = None, timeout: float = TIMEOUT) -> None:
         self.timeout = timeout
@@ -49,28 +56,59 @@ class HttpClient:
             if ca_file
             else ssl.create_default_context()
         )
+        self._conn_builders: dict[
+            str, Callable[[urllib.parse.SplitResult, float], http.client.HTTPConnection]
+        ] = {
+            "http": lambda u, t: http.client.HTTPConnection(
+                u.hostname, u.port or 80, timeout=t
+            ),
+            "https": lambda u, t: http.client.HTTPSConnection(
+                u.hostname, u.port or 443, timeout=t, context=self.ssl
+            ),
+        }
 
     def _conn(
         self, u: urllib.parse.SplitResult, timeout: float | None
     ) -> http.client.HTTPConnection:
-        t = timeout or self.timeout
-        if u.scheme == "https":
-            return http.client.HTTPSConnection(
-                u.hostname, u.port or 443, timeout=t, context=self.ssl
-            )
-        return http.client.HTTPConnection(u.hostname, u.port or 80, timeout=t)
+        effective_timeout = self.timeout if timeout is None else timeout
+        builder = self._conn_builders.get(u.scheme)
+        if builder is None:
+            raise SeloError("bad_url", u.geturl())
+        return builder(u, effective_timeout)
 
-    def _prepare_request(
-        self, method: str, url: str, body: Any = None, headers: dict[str, str] | None = None
-    ) -> tuple[http.client.HTTPConnection, str, bytes, dict[str, str]]:
+    def _open_response(
+        self,
+        method: str,
+        url: str,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
         u = check_url(url)
         data = (
             body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
         )
-        conn = self._conn(u, None)  # timeout handled by caller
+        conn = self._conn(u, timeout)
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
-        hdrs = {"Content-Type": "application/json", **(headers or {})}
-        return conn, path, data, hdrs
+        hdrs = {
+            "Content-Type": "application/json",
+            **(headers or {}),
+            **(extra_headers or {}),
+        }
+        try:
+            conn.request(method, path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+        except ssl.SSLError as e:
+            conn.close()
+            raise SeloError("tls_error", str(e)) from None
+        except (OSError, http.client.HTTPException) as e:
+            conn.close()
+            raise SeloError("unreachable", f"{url}: {e}") from None
+        except BaseException:
+            conn.close()
+            raise
+        return conn, resp
 
     def request(
         self,
@@ -80,20 +118,18 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        conn, path, data, hdrs = self._prepare_request(method, url, body, headers)
+        conn, resp = self._open_response(method, url, body, headers, timeout)
         try:
-            conn.request(method, path, body=data, headers=hdrs)
-            resp = conn.getresponse()
-            raw = resp.read(MAX_BODY + 1)
+            raw = _read_bounded(resp)
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            status = resp.status
         except ssl.SSLError as e:
             raise SeloError("tls_error", str(e)) from None
         except (OSError, http.client.HTTPException) as e:
             raise SeloError("unreachable", f"{url}: {e}") from None
         finally:
             conn.close()
-        if len(raw) > MAX_BODY:
-            raise SeloError("body_too_large")
-        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw
+        return status, resp_headers, raw
 
     def json(
         self,
@@ -120,17 +156,14 @@ class HttpClient:
         timeout: float | None = None,
     ) -> StreamResponse:
         """Abre uma requisicao cuja resposta pode ser SSE. O chamador fecha com `close()`."""
-        conn, path, data, hdrs = self._prepare_request(method, url, body, headers)
-        hdrs["Accept"] = "text/event-stream, application/json"
-        try:
-            conn.request(method, path, body=data, headers=hdrs)
-            resp = conn.getresponse()
-        except ssl.SSLError as e:
-            conn.close()
-            raise SeloError("tls_error", str(e)) from None
-        except (OSError, http.client.HTTPException) as e:
-            conn.close()
-            raise SeloError("unreachable", f"{url}: {e}") from None
+        conn, resp = self._open_response(
+            method,
+            url,
+            body,
+            headers,
+            timeout,
+            extra_headers={"Accept": "text/event-stream, application/json"},
+        )
         return StreamResponse(conn, resp)
 
 
@@ -148,12 +181,9 @@ class StreamResponse:
 
     def read_all(self) -> bytes:
         try:
-            raw = self.resp.read(MAX_BODY + 1)
+            return _read_bounded(self.resp)
         finally:
             self.close()
-        if len(raw) > MAX_BODY:
-            raise SeloError("body_too_large")
-        return raw
 
     def events(self) -> Iterator[str]:
         """Itera os campos `data:` de cada evento SSE (concatenados por linha)."""

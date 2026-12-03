@@ -46,7 +46,9 @@ class PolicyEvent:
     rpc: Any  # copia profunda da requisicao ou resposta JSON-RPC
 
 
-class NullHook:
+class NullPolicyHook:
+    """Gancho de politica padrao (nao-operacional): permite todas as requisicoes."""
+
     def check(
         self,
         direction: Direction,
@@ -59,9 +61,14 @@ class NullHook:
         return None
 
 
-class Hook(NullHook):
+class PolicyHook(NullPolicyHook):
+    """Envolve um chamavel de politica externo com falha fechada."""
+
     def __init__(self, fn: Callable[[PolicyEvent], Any], name: str = "") -> None:
-        self.fn, self.name = fn, name
+        # `fn` and `name` are public: keyword callers and attribute users
+        # of `Hook` depend on them.
+        self.fn = fn
+        self.name = name
 
     def check(
         self,
@@ -74,11 +81,11 @@ class Hook(NullHook):
     ) -> None:
         if method is None and isinstance(rpc, dict):
             method = rpc.get("method")
-        ev = PolicyEvent(
+        event = PolicyEvent(
             direction, stage, peer_id, peer_org, method, copy.deepcopy(rpc)
         )
         try:
-            self.fn(ev)
+            self.fn(event)
         except PolicyDenied as e:
             raise SeloError("policy_denied", e.reason) from None
         except Exception as e:  # noqa: BLE001 - falha fechada
@@ -87,16 +94,21 @@ class Hook(NullHook):
             ) from None
 
 
-def load_hook(spec: str | None) -> NullHook:
+# Aliases de compatibilidade retroativa
+NullHook = NullPolicyHook
+Hook = PolicyHook
+
+
+def load_hook(spec: str | None) -> NullPolicyHook:
     if not spec:
-        return NullHook()
-    module, sep, attr = spec.partition(":")
-    if not sep or not module or not attr:
+        return NullPolicyHook()
+    module_name, sep, attr_name = spec.partition(":")
+    if not sep or not module_name or not attr_name:
         raise SeloError("bad_config", "policy deve ser 'modulo:funcao'")
     try:
-        fn = getattr(importlib.import_module(module), attr)
+        callback = getattr(importlib.import_module(module_name), attr_name)
     except (ImportError, AttributeError) as e:
         raise SeloError("bad_config", f"gancho de politica {spec!r}: {e}") from None
-    if not callable(fn):
+    if not callable(callback):
         raise SeloError("bad_config", f"{spec!r} nao e chamavel")
-    return Hook(fn, spec)
+    return PolicyHook(callback, spec)

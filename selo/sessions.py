@@ -49,6 +49,46 @@ class Session:
     def recv_dir(self) -> str:
         return "r2i" if self.role == "i" else "i2r"
 
+    def is_expired(self, now: float) -> bool:
+        return now >= self.exp
+
+    def matches_initiator_keys(
+        self, my_seq: int, peer_info: CardInfo, now: float
+    ) -> bool:
+        return self.my_seq == my_seq and peer_info.is_key_usable(self.peer_seq, now)
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        return {
+            "ratchet": self.ratchet.to_dict(),
+            "peer_seq": self.peer_seq,
+            "my_seq": self.my_seq,
+        }
+
+    @classmethod
+    def from_storage_row(
+        cls, sid: str, row: tuple[str, str, str, int, dict[str, Any]]
+    ) -> Session:
+        peer_id, peer_url, role, exp, data = row
+        return cls(
+            sid,
+            peer_id,
+            peer_url,
+            role,
+            exp,
+            Ratchet.from_dict(data["ratchet"]),
+            data["peer_seq"],
+            data["my_seq"],
+        )
+
+
+def _extract_peer_error(status: int, body: Any, default_code: str) -> SeloError:
+    code = (
+        (body or {}).get("error", default_code)
+        if isinstance(body, dict)
+        else default_code
+    )
+    return SeloError(code, f"HTTP {status}")
+
 
 def prologue(responder: str, responder_seq: int) -> bytes:
     return b"selo/1/session\x00" + jcs.canonicalize(
@@ -68,6 +108,9 @@ class SessionManager:
         self._hs_locks: dict[str, threading.Lock] = {}
 
     # -- persistencia ---------------------------------------------------------------------
+    def _max_stored(self) -> int:
+        return int(self.sc.cfg.get("max_stored", 1024))
+
     def _save(self, s: Session) -> None:
         self.sc.store.save_session(
             s.sid,
@@ -75,11 +118,7 @@ class SessionManager:
             s.peer_url,
             s.role,
             s.exp,
-            {
-                "ratchet": s.ratchet.to_dict(),
-                "peer_seq": s.peer_seq,
-                "my_seq": s.my_seq,
-            },
+            s.to_storage_dict(),
         )
 
     def _load(self, sid: str) -> Session | None:
@@ -90,17 +129,7 @@ class SessionManager:
             row = self.sc.store.load_session(sid)
             if row is None:
                 return None
-            peer_id, peer_url, role, exp, data = row
-            s = Session(
-                sid,
-                peer_id,
-                peer_url,
-                role,
-                exp,
-                Ratchet.from_dict(data["ratchet"]),
-                data["peer_seq"],
-                data["my_seq"],
-            )
+            s = Session.from_storage_row(sid, row)
             self._live[sid] = s
             return s
 
@@ -165,7 +194,7 @@ class SessionManager:
         hs = HandshakeState(
             "IK",
             True,
-            prologue(info.agent_id, info.kel.seq),
+            prologue(info.agent_id, info.seq),
             s=sc.identity.agree_key,
             rs=info.agree_pub,
         )
@@ -182,20 +211,13 @@ class SessionManager:
         req = {
             "v": PROTOCOL,
             "responder": info.agent_id,
-            "responder_seq": info.kel.seq,
+            "responder_seq": info.seq,
             "m1": b64u(m1),
         }
         sc.capture("out", "handshake", req)
         status, body = sc.http.json("POST", info.base_url + SESSION_PATH, req)
         if status != 200 or not isinstance(body, dict) or "m2" not in body:
-            raise SeloError(
-                (
-                    (body or {}).get("error", "handshake_failed")
-                    if isinstance(body, dict)
-                    else "handshake_failed"
-                ),
-                f"HTTP {status}",
-            )
+            raise _extract_peer_error(status, body, "handshake_failed")
         p2 = json.loads(hs.read_message(unb64u(body["m2"])))
         sid, exp = p2.get("sid"), p2.get("exp")
         if not isinstance(sid, str) or type(exp) is not int:
@@ -207,8 +229,8 @@ class SessionManager:
             info.base_url,
             "i",
             min(exp, int(now) + int(sc.cfg["session_ttl"])),
-            Ratchet.init_alice(sk, hs.re, max_stored=int(self.sc.cfg.get("max_stored", 1024))),
-            info.kel.seq,
+            Ratchet.init_alice(sk, hs.re, max_stored=self._max_stored()),
+            info.seq,
             sc.identity.seq,
         )
         with self._lock:
@@ -217,15 +239,14 @@ class SessionManager:
         return s
 
     def _session_for(self, info: CardInfo) -> Session | None:
-        sid = self.sc.store.find_initiator_session(info.agent_id, self.sc.clock())
+        now = self.sc.clock()
+        sid = self.sc.store.find_initiator_session(info.agent_id, now)
         if sid is None:
             return None
         s = self._load(sid)
         if s is None:
             return None
-        if s.my_seq != self.sc.identity.seq or not info.kel.key_usable(
-            s.peer_seq, self.sc.clock()
-        ):
+        if not s.matches_initiator_keys(self.sc.identity.seq, info, now):
             self._drop(sid)  # alguma das chaves estaticas girou: nova sessao
             return None
         return s
@@ -248,14 +269,7 @@ class SessionManager:
         if status == 404:
             raise SeloError("unknown_session")
         if status != 200 or not isinstance(body, dict) or "error" in body:
-            raise SeloError(
-                (
-                    (body or {}).get("error", "peer_error")
-                    if isinstance(body, dict)
-                    else "peer_error"
-                ),
-                f"HTTP {status}",
-            )
+            raise _extract_peer_error(status, body, "peer_error")
         self.sc.capture("in", "session", body)
         resp = self.open(s, body, trust).get("rpc")
         if not isinstance(resp, dict):
@@ -382,8 +396,8 @@ class SessionManager:
             raise SeloError("invalid_lifetime", "iat do handshake")
         info, _trust = sc.resolve_peer_at(p1["card"], p1["agent_id"], p1["seq"])
         if (
-            not info.kel.key_usable(p1["seq"], now)
-            or info.kel.entry(p1["seq"]).agree_pub != hs.rs
+            not info.is_key_usable(p1["seq"], now)
+            or info.agree_pub_for(p1["seq"]) != hs.rs
         ):
             raise SeloError(
                 "identity_mismatch",
@@ -399,7 +413,7 @@ class SessionManager:
             info.base_url,
             "r",
             exp,
-            Ratchet.init_bob(sk, hs.e, max_stored=int(self.sc.cfg.get("max_stored", 1024))),
+            Ratchet.init_bob(sk, hs.e, max_stored=self._max_stored()),
             p1["seq"],
             my_seq,
         )
@@ -416,11 +430,11 @@ class SessionManager:
         s = self._load(sid)
         if s is None or s.role != "r":
             raise SeloError("unknown_session")
-        if now >= s.exp or not sc.identity.state.key_usable(s.my_seq, now):
+        if s.is_expired(now) or not sc.identity.is_key_usable(s.my_seq, now):
             self._drop(sid)
             raise SeloError("unknown_session")
         info, trust = sc.resolve_peer_at(s.peer_url, s.peer_id, s.peer_seq)
-        if not info.kel.key_usable(s.peer_seq, now):
+        if not info.is_key_usable(s.peer_seq, now):
             self._drop(sid)
             raise SeloError("unknown_session")
         msg = req.json()

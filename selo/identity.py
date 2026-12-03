@@ -14,6 +14,9 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 
 from . import jcs
 from .crypto.primitives import (
+    AgentId,
+    Ed25519PublicKey,
+    X25519PublicKey,
     b64u,
     ed25519_from_bytes,
     ed25519_generate,
@@ -33,8 +36,9 @@ ROTATION_GRACE = 300
 KEL_DOMAIN = b"selo/1/kel\x00"
 
 
-def derive_agent_id(genesis_sig_pub: bytes) -> str:
-    return "selo:" + b64u(sha256(b"selo/1/agent-id\x00", genesis_sig_pub)[:24])
+def derive_agent_id(genesis_sig_pub: bytes) -> AgentId:
+    pub = Ed25519PublicKey(genesis_sig_pub)
+    return AgentId("selo:" + b64u(sha256(b"selo/1/agent-id\x00", pub)[:24]))
 
 
 def statement_hash(body: dict[str, Any]) -> str:
@@ -48,8 +52,8 @@ def _sign(sk: ed25519.Ed25519PrivateKey, body: dict[str, Any]) -> str:
 @dataclass
 class KeyEntry:
     seq: int
-    sig_pub: bytes
-    agree_pub: bytes
+    sig_pub: Ed25519PublicKey
+    agree_pub: X25519PublicKey
     iat: int
 
 
@@ -118,11 +122,13 @@ def verify_kel(kel: Any) -> KelState:
                 "sig_pub",
                 "agree_pub",
                 "iat",
-            }:
+            } or len(sigs) != 1:
                 raise SeloError("bad_kel", "inception")
-            sig_pub, agree_pub = unb64u(b["sig_pub"]), unb64u(b["agree_pub"])
-            if len(sig_pub) != 32 or len(agree_pub) != 32 or len(sigs) != 1:
-                raise SeloError("bad_kel", "inception")
+            try:
+                sig_pub = Ed25519PublicKey.from_b64u(b["sig_pub"])
+                agree_pub = X25519PublicKey.from_b64u(b["agree_pub"])
+            except SeloError:
+                raise SeloError("bad_kel", "inception") from None
             if not ed25519_verify(sig_pub, unb64u(sigs[0]), data):
                 raise SeloError("bad_kel", "assinatura da inception")
             agent_id = derive_agent_id(sig_pub)
@@ -137,9 +143,11 @@ def verify_kel(kel: Any) -> KelState:
                     or len(sigs) != 2
                 ):
                     raise SeloError("bad_kel", "rotation")
-                sig_pub, agree_pub = unb64u(b["sig_pub"]), unb64u(b["agree_pub"])
-                if len(sig_pub) != 32 or len(agree_pub) != 32:
-                    raise SeloError("bad_kel", "rotation")
+                try:
+                    sig_pub = Ed25519PublicKey.from_b64u(b["sig_pub"])
+                    agree_pub = X25519PublicKey.from_b64u(b["agree_pub"])
+                except SeloError:
+                    raise SeloError("bad_kel", "rotation") from None
                 if not (
                     ed25519_verify(cur.sig_pub, unb64u(sigs[0]), data)
                     and ed25519_verify(sig_pub, unb64u(sigs[1]), data)
@@ -202,9 +210,19 @@ class Identity:
     def agree_key(self) -> x25519.X25519PrivateKey:
         return self.agree_keys[-1]
 
+    @property
+    def kel_length(self) -> int:
+        return len(self.kel)
+
+    def is_key_usable(
+        self, seq: int, now: float, msg_iat: float | None = None
+    ) -> bool:
+        """Verifica se a chave na geracao `seq` desta identidade ainda pode ser usada."""
+        return self.state.key_usable(seq, now, msg_iat)
+
     def agree_key_for(self, seq: int, now: float) -> x25519.X25519PrivateKey:
         """Chave de acordo para mensagens enderecadas a `seq` (atual ou anterior na janela)."""
-        if not self.state.key_usable(seq, now):
+        if not self.is_key_usable(seq, now):
             raise SeloError(
                 "wrong_recipient", "seq de chave do destinatario nao aceito"
             )
