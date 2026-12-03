@@ -121,7 +121,7 @@ def seal(
         "sender_card": sender_card_url,
         "sender_seq": sender.seq,
         "recipient": recipient.agent_id,
-        "recipient_seq": recipient.kel.seq,
+        "recipient_seq": recipient.seq,
         "msg": b64u(_fixed["msg"] if _fixed else os.urandom(16)),
         "iat": iat,
         "exp": iat + ttl,
@@ -221,13 +221,13 @@ def open_envelope(
     sender = resolve_sender(h)
     if sender.agent_id != h["sender"]:
         raise SeloError("identity_mismatch")
-    if not sender.kel.key_usable(h["sender_seq"], now, h["iat"]):
+    if not sender.is_key_usable(h["sender_seq"], now, h["iat"]):
         raise SeloError("bad_signature", "chave do remetente fora da janela")
 
     # Se nao verificamos com chave em cache, verifica agora com a chave do Card resolvido
     if ctx is None:
         ctx = EnvelopeContext.from_wire(env, h)
-        ctx.verify_signature(sender.kel.entry(h["sender_seq"]).sig_pub)
+        ctx.verify_signature(sender.sig_pub_for(h["sender_seq"]))
 
     replay(h["sender"], h["msg"], h["exp"])
     org = escrow_org(sender)

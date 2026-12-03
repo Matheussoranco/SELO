@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from . import channel, envelope
-from .card import WELL_KNOWN, CardInfo, build_card, local_view
+from .card import WELL_KNOWN, CardInfo, build_card, card_needs_refresh, local_view
 from .config import from_dict
 from .crypto.primitives import b64u, unb64u
 from .errors import SeloError
@@ -128,13 +128,13 @@ class Sidecar:
     def rotate_keys(self) -> None:
         with self._id_lock:
             self.identity.rotate(int(self.clock()))
-            self._save_identity(self.identity, self.store._data_key)
+            self._save_identity(self.identity, self.store.data_key)
             self._card = None
 
     def revoke_identity(self) -> None:
         with self._id_lock:
             self.identity.revoke(int(self.clock()))
-            self._save_identity(self.identity, self.store._data_key)
+            self._save_identity(self.identity, self.store.data_key)
             self._card = None
 
     # -- ciclo de vida --------------------------------------------------------------------
@@ -193,11 +193,8 @@ class Sidecar:
     def card(self) -> dict[str, Any]:
         now = int(self.clock())
         with self._card_lock:
-            c = self._card
-            if c is not None:
-                p = c["capabilities"]["extensions"][0]["params"]
-                if now < p["iat"] + (p["exp"] - p["iat"]) // 2:
-                    return c
+            if self._card is not None and not card_needs_refresh(self._card, now):
+                return self._card
             cc = self.cfg["card"]
             self._card = build_card(
                 self.identity,
@@ -268,7 +265,7 @@ class Sidecar:
     ) -> tuple[CardInfo, PeerTrust]:
         """Card do par; busca de novo se ele usa uma chave mais nova que a do Card em cache."""
         info, trust = self.peers.get(url, expected_id=agent_id)
-        if seq > info.kel.seq:
+        if seq > info.seq:
             info, trust = self.peers.get(url, expected_id=agent_id, refresh=True)
         return info, trust
 
@@ -391,6 +388,27 @@ class Sidecar:
                 continue
             yield self.after_inbound(rpc, ev, sender, trust)
 
+    def _check_policy_response(
+        self,
+        direction: str,
+        rpc: dict[str, Any],
+        resp: dict[str, Any],
+        peer: CardInfo,
+        trust: PeerTrust,
+    ) -> dict[str, Any]:
+        try:
+            self.hook.check(
+                direction,
+                "response",
+                peer.agent_id,
+                trust.org,
+                resp,
+                method=rpc.get("method"),
+            )
+        except SeloError as e:
+            return _rpc_error(rpc.get("id"), e)
+        return resp
+
     def before_inbound(
         self, rpc: dict[str, Any], sender: CardInfo, trust: PeerTrust
     ) -> dict[str, Any]:
@@ -404,18 +422,7 @@ class Sidecar:
         sender: CardInfo,
         trust: PeerTrust,
     ) -> dict[str, Any]:
-        try:
-            self.hook.check(
-                "inbound",
-                "response",
-                sender.agent_id,
-                trust.org,
-                resp,
-                method=rpc.get("method"),
-            )
-        except SeloError as e:
-            return _rpc_error(rpc.get("id"), e)
-        return resp
+        return self._check_policy_response("inbound", rpc, resp, sender, trust)
 
     # -- envio ----------------------------------------------------------------------------
     def resolve_ref(self, ref: str) -> str:
@@ -462,18 +469,7 @@ class Sidecar:
         info: CardInfo,
         trust: PeerTrust,
     ) -> dict[str, Any]:
-        try:
-            self.hook.check(
-                "outbound",
-                "response",
-                info.agent_id,
-                trust.org,
-                resp,
-                method=rpc.get("method"),
-            )
-        except SeloError as e:
-            return _rpc_error(rpc.get("id"), e)
-        return resp
+        return self._check_policy_response("outbound", rpc, resp, info, trust)
 
     def send_envelope(
         self,

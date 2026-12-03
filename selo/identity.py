@@ -210,9 +210,19 @@ class Identity:
     def agree_key(self) -> x25519.X25519PrivateKey:
         return self.agree_keys[-1]
 
+    @property
+    def kel_length(self) -> int:
+        return len(self.kel)
+
+    def is_key_usable(
+        self, seq: int, now: float, msg_iat: float | None = None
+    ) -> bool:
+        """Verifica se a chave na geracao `seq` desta identidade ainda pode ser usada."""
+        return self.state.key_usable(seq, now, msg_iat)
+
     def agree_key_for(self, seq: int, now: float) -> x25519.X25519PrivateKey:
         """Chave de acordo para mensagens enderecadas a `seq` (atual ou anterior na janela)."""
-        if not self.state.key_usable(seq, now):
+        if not self.is_key_usable(seq, now):
             raise SeloError(
                 "wrong_recipient", "seq de chave do destinatario nao aceito"
             )

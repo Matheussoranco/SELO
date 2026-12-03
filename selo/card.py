@@ -127,11 +127,37 @@ class CardInfo:
     card: dict[str, Any] = field(repr=False)
 
     @property
+    def seq(self) -> int:
+        return self.kel.seq
+
+    @property
+    def sig_pub(self) -> bytes:
+        return self.kel.current.sig_pub
+
+    @property
     def agree_pub(self) -> bytes:
         return self.kel.current.agree_pub
 
-    def pin(self) -> tuple:
+    def is_key_usable(
+        self, seq: int, now: float, msg_iat: float | None = None
+    ) -> bool:
+        return self.kel.key_usable(seq, now, msg_iat)
+
+    def sig_pub_for(self, seq: int) -> bytes:
+        return self.kel.entry(seq).sig_pub
+
+    def agree_pub_for(self, seq: int) -> bytes:
+        return self.kel.entry(seq).agree_pub
+
+    def pin(self) -> tuple[int, str]:
         return (len(self.kel_raw) - 1, self.kel.head)
+
+
+def card_needs_refresh(card: dict[str, Any], now: float) -> bool:
+    """Indica se um Agent Card ja passou da metade de sua validade e deve ser reemitido."""
+    params = selo_params(card)
+    iat, exp = params["iat"], params["exp"]
+    return now >= iat + (exp - iat) // 2
 
 
 def selo_params(card: Any) -> dict[str, Any]:
