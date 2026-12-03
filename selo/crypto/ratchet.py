@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import x25519
 
 from ..errors import SeloError
 from .primitives import (
+    X25519PublicKey,
     aead_open,
     aead_seal,
     b64u,
@@ -73,7 +74,7 @@ def open_with(mk: bytes, ad: bytes, ct: bytes) -> bytes:
 class RatchetHeader:
     """Cabecalho autenticado de uma mensagem do Double Ratchet."""
 
-    dh: bytes
+    dh: X25519PublicKey
     pn: int
     n: int
 
@@ -89,9 +90,10 @@ class RatchetHeader:
         pn, n = raw["pn"], raw["n"]
         if not all(type(x) is int and 0 <= x < 2**32 for x in (pn, n)):
             raise SeloError("bad_header")
-        dh = unb64u(raw["dh"])
-        if len(dh) != 32:
-            raise SeloError("bad_header")
+        try:
+            dh = X25519PublicKey.from_b64u(raw["dh"])
+        except SeloError:
+            raise SeloError("bad_header") from None
         return cls(dh=dh, pn=pn, n=n)
 
 

@@ -10,12 +10,32 @@ import json
 import os
 import sqlite3
 import threading
+from dataclasses import dataclass
 from typing import Any
 
-from .crypto.primitives import aead_open, aead_seal
+from .crypto.primitives import Nonce, SymmetricKey, aead_open, aead_seal
 from .errors import SeloError
 
 SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class OutboundPushTarget:
+    """Destino local registrado no cliente para uma referencia de push."""
+
+    webhook: str
+    server_id: str
+
+
+@dataclass(frozen=True)
+class InboundPushRegistration:
+    """Entrada de push registrada no servidor para entrega via envelope SELO."""
+
+    dest_url: str
+    dest_id: str
+    ref: str
+    token: str
+    peer_id: str
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -39,7 +59,7 @@ class Store:
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self.path = path
-        self._data_key = data_key or os.urandom(32)
+        self._data_key = SymmetricKey(data_key) if data_key is not None else SymmetricKey(os.urandom(32))
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.execute(
@@ -103,9 +123,13 @@ class Store:
             )
 
     # -- sessoes (estado cifrado) ---------------------------------------------------------
+    @property
+    def data_key(self) -> SymmetricKey:
+        return self._data_key
+
     def _seal(self, sid: str, data: dict[str, Any]) -> bytes:
-        nonce = os.urandom(12)
-        return nonce + aead_seal(
+        nonce = Nonce(os.urandom(12))
+        return bytes(nonce) + aead_seal(
             self._data_key,
             nonce,
             b"selo/1/state\x00" + sid.encode(),
@@ -113,9 +137,10 @@ class Store:
         )
 
     def _open(self, sid: str, blob: bytes) -> dict[str, Any]:
+        nonce = Nonce(blob[:12])
         return json.loads(
             aead_open(
-                self._data_key, blob[:12], b"selo/1/state\x00" + sid.encode(), blob[12:]
+                self._data_key, nonce, b"selo/1/state\x00" + sid.encode(), blob[12:]
             )
         )
 
@@ -176,12 +201,12 @@ class Store:
                 (ref, webhook, server_id, int(now)),
             )
 
-    def get_push_out(self, ref: str) -> tuple[str, str] | None:
+    def get_push_out(self, ref: str) -> OutboundPushTarget | None:
         with self._lock:
             row = self._db.execute(
                 "SELECT webhook, server_id FROM push_out WHERE ref=?", (ref,)
             ).fetchone()
-        return (row[0], row[1]) if row else None
+        return OutboundPushTarget(row[0], row[1]) if row else None
 
     def add_push_in(
         self,
@@ -199,7 +224,7 @@ class Store:
                 (pid, dest_url, dest_id, ref, token, peer_id, int(now)),
             )
 
-    def get_push_in(self, pid: str) -> dict[str, str] | None:
+    def get_push_in(self, pid: str) -> InboundPushRegistration | None:
         with self._lock:
             row = self._db.execute(
                 "SELECT dest_url, dest_id, ref, token, peer_id FROM push_in WHERE id=?",
@@ -207,4 +232,4 @@ class Store:
             ).fetchone()
         if row is None:
             return None
-        return dict(zip(("dest_url", "dest_id", "ref", "token", "peer_id"), row))
+        return InboundPushRegistration(*row)

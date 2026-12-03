@@ -17,6 +17,7 @@ import copy
 import os
 import re
 import urllib.parse
+from dataclasses import dataclass
 from typing import Any
 
 from . import envelope
@@ -24,12 +25,83 @@ from .card import CardInfo, normalize_base
 from .crypto.primitives import b64u
 from .errors import SeloError
 from .net import Request, Response, is_loopback_host
+from .store import InboundPushRegistration, OutboundPushTarget
 
 PUSH_PATH = "/selo/v1/push/"
 _REF = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
 
-def _configs(rpc: dict[str, Any]) -> list:
+@dataclass(frozen=True)
+class PushEndpoint:
+    """Endpoint push SELO validado (`<base_url>/selo/v1/push/<ref>`)."""
+
+    base_url: str
+    ref: str
+
+    @property
+    def url(self) -> str:
+        return f"{self.base_url}{PUSH_PATH}{self.ref}"
+
+    @classmethod
+    def parse(cls, url: str) -> PushEndpoint:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment:
+            raise SeloError("push_destination_denied", "URL de push invalida")
+        if not u.path.startswith(PUSH_PATH) or not _REF.match(u.path[len(PUSH_PATH) :]):
+            raise SeloError("push_destination_denied", "URL nao e um endpoint push SELO")
+        return cls(normalize_base(f"{u.scheme}://{u.netloc}"), u.path[len(PUSH_PATH) :])
+
+
+@dataclass(frozen=True)
+class PushConfig:
+    """Visao tipada de uma configuracao de notificacao push A2A."""
+
+    url: str
+    token: str = ""
+
+    @property
+    def is_selo_endpoint(self) -> bool:
+        return urllib.parse.urlsplit(self.url).path.startswith(PUSH_PATH)
+
+    def validate_local_webhook(self) -> None:
+        hook = urllib.parse.urlsplit(self.url)
+        if hook.scheme not in ("http", "https") or not hook.hostname:
+            raise SeloError("push_destination_denied", "webhook local invalido")
+        if not is_loopback_host(hook.hostname):
+            raise SeloError(
+                "push_destination_denied",
+                "o webhook do agente deve ser local (loopback)",
+            )
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> PushConfig:
+        return cls(url=raw["url"], token=str(raw.get("token") or ""))
+
+
+@dataclass(frozen=True)
+class PushNotification:
+    """Corpo tipado de uma notificacao push transportada em envelope SELO."""
+
+    ref: str
+    token: str
+    payload: Any
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"push": {"ref": self.ref, "token": self.token, "payload": self.payload}}
+
+    @classmethod
+    def from_wire(cls, body: dict[str, Any], expected_ref: str) -> PushNotification:
+        raw = body.get("push")
+        if not isinstance(raw, dict) or raw.get("ref") != expected_ref:
+            raise SeloError("unknown_push")
+        return cls(
+            ref=expected_ref,
+            token=str(raw.get("token") or ""),
+            payload=raw.get("payload"),
+        )
+
+
+def _configs(rpc: dict[str, Any]) -> list[dict[str, Any]]:
     """Referencias (dict mutavel) as configuracoes push dentro de uma requisicao."""
     method = rpc.get("method")
     params = rpc.get("params")
@@ -47,34 +119,23 @@ def _configs(rpc: dict[str, Any]) -> list:
 
 
 def _split_push_url(url: str) -> tuple[str, str]:
-    u = urllib.parse.urlsplit(url)
-    if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment:
-        raise SeloError("push_destination_denied", "URL de push invalida")
-    if not u.path.startswith(PUSH_PATH) or not _REF.match(u.path[len(PUSH_PATH) :]):
-        raise SeloError("push_destination_denied", "URL nao e um endpoint push SELO")
-    return normalize_base(f"{u.scheme}://{u.netloc}"), u.path[len(PUSH_PATH) :]
+    endpoint = PushEndpoint.parse(url)
+    return endpoint.base_url, endpoint.ref
 
 
 # -- cliente --------------------------------------------------------------------------------
 def rewrite_outbound(sc: Any, rpc: dict[str, Any], info: CardInfo) -> dict[str, Any]:
-    cfgs = _configs(rpc)
-    if not cfgs:
+    if not _configs(rpc):
         return rpc
     rpc = copy.deepcopy(rpc)
-    for cfg in _configs(rpc):
-        hook = urllib.parse.urlsplit(cfg["url"])
-        if hook.path.startswith(PUSH_PATH):
+    for raw_cfg in _configs(rpc):
+        cfg = PushConfig.from_raw(raw_cfg)
+        if cfg.is_selo_endpoint:
             continue  # ja e um endpoint push SELO: o servidor decide pela lista de permitidos
-        if hook.scheme not in ("http", "https") or not hook.hostname:
-            raise SeloError("push_destination_denied", "webhook local invalido")
-        if not is_loopback_host(hook.hostname):
-            raise SeloError(
-                "push_destination_denied",
-                "o webhook do agente deve ser local (loopback)",
-            )
+        cfg.validate_local_webhook()
         ref = b64u(os.urandom(16))
-        sc.store.add_push_out(ref, cfg["url"], info.agent_id, sc.clock())
-        cfg["url"] = f"{sc.base_url}{PUSH_PATH}{ref}"
+        sc.store.add_push_out(ref, cfg.url, info.agent_id, sc.clock())
+        raw_cfg["url"] = PushEndpoint(sc.base_url, ref).url
     return rpc
 
 
@@ -82,20 +143,19 @@ def handle_delivery(sc: Any, req: Request, ref: str) -> Response:
     env = req.json()
     sc.capture("in", "envelope", env)
     opened, trust = sc.open_incoming(env, "push")
-    target = sc.store.get_push_out(ref)
-    push = opened.body.get("push")
-    if target is None or not isinstance(push, dict) or push.get("ref") != ref:
+    target: OutboundPushTarget | None = sc.store.get_push_out(ref)
+    if target is None:
         raise SeloError("unknown_push")
-    webhook, server_id = target
-    if opened.sender.agent_id != server_id:
+    notification = PushNotification.from_wire(opened.body, expected_ref=ref)
+    if opened.sender.agent_id != target.server_id:
         raise SeloError(
             "push_sender_mismatch", "notificacao de agente diferente do servidor"
         )
     status, _h, _b = sc.http.request(
         "POST",
-        webhook,
-        push.get("payload"),
-        {"X-A2A-Notification-Token": str(push.get("token") or "")},
+        target.webhook,
+        notification.payload,
+        {"X-A2A-Notification-Token": notification.token},
     )
     resp = envelope.seal(
         sender=sc.identity,
@@ -123,55 +183,54 @@ def rewrite_inbound(sc: Any, rpc: dict[str, Any], sender: CardInfo) -> dict[str,
     if not _configs(rpc):
         return rpc
     rpc = copy.deepcopy(rpc)
-    for cfg in _configs(rpc):
-        base, ref = _split_push_url(cfg["url"])
-        if not _allowed(sc, base, sender):  # antes de qualquer conexao
+    for raw_cfg in _configs(rpc):
+        cfg = PushConfig.from_raw(raw_cfg)
+        endpoint = PushEndpoint.parse(cfg.url)
+        if not _allowed(sc, endpoint.base_url, sender):  # antes de qualquer conexao
             raise SeloError(
-                "push_destination_denied", f"{base} fora de push.allowed_destinations"
+                "push_destination_denied",
+                f"{endpoint.base_url} fora de push.allowed_destinations",
             )
         try:
-            dest, _trust = sc.peers.get(base)
+            dest, _trust = sc.peers.get(endpoint.base_url)
         except SeloError as e:
             raise SeloError(
-                "push_destination_denied", f"{base} nao e um endpoint SELO ({e.code})"
+                "push_destination_denied",
+                f"{endpoint.base_url} nao e um endpoint SELO ({e.code})",
             ) from None
         pid = b64u(os.urandom(16))
         sc.store.add_push_in(
             pid,
-            base,
+            endpoint.base_url,
             dest.agent_id,
-            ref,
-            str(cfg.get("token") or ""),
+            endpoint.ref,
+            cfg.token,
             sender.agent_id,
             sc.clock(),
         )
-        cfg["url"] = f"http://127.0.0.1:{sc.intake.port}/push-intake/{pid}"
+        raw_cfg["url"] = f"http://127.0.0.1:{sc.intake.port}/push-intake/{pid}"
     return rpc
 
 
 def handle_intake(sc: Any, req: Request) -> Response:
     if req.method != "POST" or not req.path.startswith("/push-intake/"):
         return Response(404, {"error": "not_found"})
-    entry: dict[str, str] | None = sc.store.get_push_in(
+    entry: InboundPushRegistration | None = sc.store.get_push_in(
         req.path[len("/push-intake/") :]
     )
     if entry is None:
         return Response(404, {"error": "not_found"})
-    payload = req.json()
+    notification = PushNotification(
+        ref=entry.ref, token=entry.token, payload=req.json()
+    )
     try:
-        info, trust = sc.peers.get(entry["dest_url"], expected_id=entry["dest_id"])
+        info, trust = sc.peers.get(entry.dest_url, expected_id=entry.dest_id)
         sc.send_envelope(
             info,
             trust,
-            {
-                "push": {
-                    "ref": entry["ref"],
-                    "token": entry["token"],
-                    "payload": payload,
-                }
-            },
+            notification.to_wire(),
             t="push",
-            path=PUSH_PATH + entry["ref"],
+            path=PUSH_PATH + entry.ref,
         )
     except SeloError as e:
         return Response(502, {"error": e.code})
