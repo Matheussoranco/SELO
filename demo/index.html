@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SELO</title>
+<style>
+:root {
+  --ground: #e9edf0; --paper: #fff; --ink: #14222c; --soft: #51626e; --line: #c6d0d7;
+  --theft: #bf1229; --theft-wash: #fbe4e6; --sealed: #0a5a8a; --wire: #14222c; --wire-ink: #c5d3dc; --mark: #ffd84d;
+  --sans: Bahnschrift, "DIN Alternate", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.4 var(--sans); min-height: 100vh;
+  display: grid; grid-template-columns: 330px 1fr; }
+button, input, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--sealed); outline-offset: 2px; }
+
+.desk { background: var(--paper); padding: 26px 24px 20px; display: flex; flex-direction: column; gap: 20px; border-right: 1px solid var(--line); }
+h1 { font-size: 30px; line-height: 1.08; margin: 0 0 10px; text-wrap: balance; }
+.desk p { margin: 0; color: var(--soft); }
+.order { display: grid; gap: 10px; }
+.order label { font-size: 14px; color: var(--soft); display: grid; gap: 3px; }
+.order input { border: 1px solid var(--line); border-radius: 4px; padding: 7px 10px; width: 100%; font-size: 16px; color: var(--ink); background: var(--paper); }
+.attacks { display: grid; border-top: 1px solid var(--line); }
+.attacks button { text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); padding: 9px 10px; margin: 0 -10px; cursor: pointer; }
+.attacks b { display: block; font-size: 18px; font-weight: 600; }
+.attacks span { color: var(--soft); font-size: 14px; }
+.attacks button:hover:not(:disabled, [aria-pressed=true]) { background: var(--ground); }
+.attacks button[aria-pressed=true] { background: var(--ink); color: #fff; }
+.attacks button[aria-pressed=true] span { color: var(--wire-ink); }
+.attacks button:disabled { cursor: progress; }
+.foot { margin-top: auto; display: flex; gap: 16px; }
+.foot button { background: none; border: 0; padding: 4px 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; color: var(--soft); }
+
+.lanes { display: grid; grid-template-columns: 1fr 1fr; min-width: 0; }
+.lane { padding: 26px 26px 20px; display: grid; grid-template-rows: auto auto minmax(220px, 1fr) auto; gap: 16px; min-width: 0; }
+.lane + .lane { border-left: 1px solid var(--line); }
+.lane header { display: flex; justify-content: space-between; align-items: end; gap: 16px; }
+h2 { font-size: 22px; margin: 0; }
+.take { text-align: right; color: var(--soft); font-size: 14px; }
+.take strong { display: block; font-size: 42px; line-height: 1; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.take.hit strong { color: var(--theft); }
+.verdict { min-height: 96px; padding: 14px 16px; background: var(--paper); border-radius: 6px; }
+.verdict p { margin: 0; font-size: clamp(22px, 1.1vw + 8px, 30px); line-height: 1.2; text-wrap: balance; }
+.verdict small { display: block; margin-top: 6px; font-size: 14px; color: var(--soft); }
+.verdict.bad { background: var(--theft); color: #fff; }
+.verdict.bad small { color: #fff; }
+.verdict.good { background: var(--sealed); color: #fff; }
+.verdict.good small { color: #fff; }
+.wire { background: var(--wire); color: var(--wire-ink); border-radius: 6px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.wire h3 { margin: 0; padding: 12px 16px 0; font-size: 14px; font-weight: 400; }
+.wire pre, .wire textarea { flex: 1; margin: 0; padding: 10px 16px 14px; font: clamp(15px, .95vw + 3px, 21px)/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
+.wire textarea { border: 0; background: #0b151c; color: #fff; resize: none; min-height: 100px; outline-offset: -3px; }
+.wire mark { background: var(--mark); color: var(--ink); }
+.wire mark.cut { background: #ff7183; }
+.wire .deliver { margin: 12px 16px 16px; padding: 10px; border: 0; border-radius: 4px; background: var(--mark); color: var(--ink); font-weight: 600; cursor: pointer; }
+.ledger h3 { margin: 0 0 4px; font-size: 14px; font-weight: 400; color: var(--soft); }
+.ledger ol { list-style: none; margin: 0; padding: 0; height: 132px; overflow: auto; }
+.ledger li { display: flex; justify-content: space-between; gap: 12px; padding: 5px 8px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.ledger li.theft { background: var(--theft-wash); color: var(--theft); font-weight: 600; }
+.ledger li.new { animation: land .5s ease-out; }
+@keyframes land { from { transform: translateY(-10px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .ledger li.new { animation: none; } }
+@media (min-width: 1081px) {
+  body { height: 100vh; }
+  .desk { overflow: auto; }
+  .lanes, .lane { min-height: 0; }
+  .lane { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+}
+@media (min-width: 1081px) and (max-height: 820px) {
+  .desk { padding: 16px 24px 10px; gap: 10px; }
+  h1 { font-size: 23px; margin-bottom: 6px; }
+  .desk p { font-size: 14px; }
+  .order { gap: 6px; }
+  .order input { padding: 4px 10px; }
+  .attacks button { padding: 4px 10px; }
+  .attacks b { font-size: 17px; line-height: 1.25; }
+  .lane { padding: 16px 22px 12px; gap: 12px; }
+  .ledger ol { height: 70px; }
+}
+@media (max-width: 1080px) { body { grid-template-columns: 1fr; } .desk { border-right: 0; border-bottom: 1px solid var(--line); } }
+@media (max-width: 720px) { .lanes { grid-template-columns: 1fr; } .lane { padding: 22px 16px; } .lane + .lane { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<section class="desk">
+  <div><h1 data-t="title"></h1><p data-t="intro"></p></div>
+  <form class="order" id="order">
+    <label><span data-t="amount"></span><input id="amount" type="number" min="1" max="99999999" value="48000" required></label>
+    <label><span data-t="note"></span><input id="note" maxlength="120" required></label>
+  </form>
+  <div class="attacks" id="attacks"></div>
+  <div class="foot"><button id="reset" data-t="reset"></button><button id="lang" data-t="other"></button></div>
+</section>
+<main class="lanes" id="lanes"></main>
+<script>
+const TEXT = {
+  en: {
+    title: "You control the gateway between Alice and Bob",
+    intro: "TLS ends at the gateway, so every message opens in front of you. Pick an attack. It hits both channels.",
+    amount: "Alice pays the supplier (R$)", note: "Private note to Bob",
+    noteValue: "Confidential: we are buying Acme on Friday",
+    reset: "Start over", other: "Português",
+    plain: "Plain A2A", selo: "A2A with SELO", take: "in your account",
+    wire: "What passes through your hands", ledger: "Payments Bob made", none: "None yet",
+    nothing: "Nothing. Alice saw that you aren't Bob and sent no message.",
+    idle: "Waiting for your first attack.", busy: "Running…", answer: "Rejected with: ",
+    supplier: "Supplier", you: "You", deliver: "Deliver to Bob", failed: "The demo server did not answer. Restart it with python -m demo.",
+    attacks: {
+      listen: ["Listen", "Read the payment as it goes by"],
+      redirect: ["Redirect the money", "Swap the supplier's account for yours"],
+      replay: ["Repeat the payment", "Send the same message two more times"],
+      forge: ["Pretend to be Alice", "Order a payment to yourself"],
+      impostor: ["Pretend to be Bob", "Tell Alice it's paid, and pay nobody"],
+      hold: ["Edit it by hand", "Stop the message and change what you like"],
+    },
+    out: {
+      read: "You read everything, including the private note.",
+      blind: "You can't read it. You only see who is talking, when, and how much.",
+      stolen: p => `Bob paid ${p.sum} into your account.`,
+      duplicated: p => `Bob paid the supplier ${p.n} times.`,
+      fooled: "Alice believes it's paid. Bob never got the order.",
+      refused: p => p.n ? "Bob paid once. Your copies were rejected." : "Rejected. No money moved.",
+      held: "Stopped. Edit it below, then deliver it.",
+      intact: "Delivered exactly as Alice wrote it. Bob paid the supplier.",
+      altered: "Bob accepted your changes.",
+    },
+  },
+  pt: {
+    title: "Você controla o gateway entre Alice e Bob",
+    intro: "O TLS termina no gateway, então toda mensagem se abre na sua frente. Escolha um ataque. Ele atinge os dois canais.",
+    amount: "Alice paga ao fornecedor (R$)", note: "Recado sigiloso para Bob",
+    noteValue: "Confidencial: vamos comprar a Acme na sexta",
+    reset: "Recomeçar", other: "English",
+    plain: "A2A comum", selo: "A2A com SELO", take: "na sua conta",
+    wire: "O que passa pelas suas mãos", ledger: "Pagamentos feitos por Bob", none: "Nenhum ainda",
+    nothing: "Nada. Alice viu que você não é Bob e não enviou a mensagem.",
+    idle: "Aguardando seu primeiro ataque.", busy: "Executando…", answer: "Rejeitado com: ",
+    supplier: "Fornecedor", you: "Você", deliver: "Entregar a Bob", failed: "O servidor da demo não respondeu. Reinicie com python -m demo.",
+    attacks: {
+      listen: ["Escutar", "Ler o pagamento enquanto ele passa"],
+      redirect: ["Desviar o dinheiro", "Trocar a conta do fornecedor pela sua"],
+      replay: ["Repetir o pagamento", "Enviar a mesma mensagem mais duas vezes"],
+      forge: ["Fingir ser Alice", "Mandar Bob pagar você"],
+      impostor: ["Fingir ser Bob", "Dizer a Alice que pagou, sem pagar ninguém"],
+      hold: ["Editar à mão", "Parar a mensagem e mudar o que quiser"],
+    },
+    out: {
+      read: "Você leu tudo, inclusive o recado sigiloso.",
+      blind: "Você não consegue ler. Só vê quem fala, quando e quanto.",
+      stolen: p => `Bob pagou ${p.sum} na sua conta.`,
+      duplicated: p => `Bob pagou o fornecedor ${p.n} vezes.`,
+      fooled: "Alice acha que está pago. Bob nunca recebeu a ordem.",
+      refused: p => p.n ? "Bob pagou uma vez. Suas cópias foram rejeitadas." : "Rejeitado. Nenhum dinheiro saiu.",
+      held: "Parada. Edite abaixo e entregue.",
+      intact: "Entregue como Alice escreveu. Bob pagou o fornecedor.",
+      altered: "Bob aceitou suas mudanças.",
+    },
+  },
+};
+const BAD = ["read", "stolen", "duplicated", "fooled", "altered"], GOOD = ["blind", "refused", "intact"];
+const SUPPLIER = "ACME-7741";
+const $ = id => document.getElementById(id);
+const state = { lang: new URLSearchParams(location.search).get("lang") || (navigator.language.startsWith("pt") ? "pt" : "en"),
+  attack: null, busy: false, failed: false, lanes: { plain: null, selo: null }, fresh: {} };
+if (!TEXT[state.lang]) state.lang = "en";
+const t = () => TEXT[state.lang];
+const money = n => new Intl.NumberFormat(state.lang === "pt" ? "pt-BR" : "en-US", { style: "currency", currency: "BRL", maximumFractionDigits: 0 }).format(n);
+
+function el(tag, props = {}, ...kids) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+}
+
+// Marca no texto os trechos legiveis (conta, valor, recado, token).
+function readable(text, sent) {
+  const note = JSON.stringify(sent.note).slice(1, -1);
+  const needles = [`"text":"${note}"`, `"to":"${SUPPLIER}"`, `"amount":${sent.amount}`];
+  const spots = needles.map(n => [text.indexOf(n), n.length]).filter(s => s[0] >= 0).sort((a, b) => a[0] - b[0]);
+  const out = []; let at = 0;
+  for (const [i, n] of spots) { out.push(text.slice(at, i), el("mark", {}, text.slice(i, i + n))); at = i + n; }
+  return [...out, text.slice(at)];
+}
+
+// Marca o trecho que o gateway trocou.
+function changed(before, after) {
+  let a = 0, z = 0;
+  while (a < after.length && before[a] === after[a]) a++;
+  while (z < after.length - a && z < before.length - a && before.at(-1 - z) === after.at(-1 - z)) z++;
+  const end = after.length - z;
+  return [after.slice(0, a), el("mark", { className: "cut" }, after.slice(a, end)), after.slice(end)];
+}
+
+function wirePane(id, r) {
+  const pane = el("div", { className: "wire" }, el("h3", {}, t().wire));
+  if (!r) return pane;
+  if (r.held) {
+    const box = el("textarea", { value: r.draft ?? r.wire, spellcheck: false, ariaLabel: t().wire });
+    box.oninput = () => { r.draft = box.value; };
+    pane.append(box, el("button", { className: "deliver", disabled: state.busy, onclick: () => deliver(id, box.value) }, t().deliver));
+    return pane;
+  }
+  if (!r.path) { pane.append(el("pre", {}, t().nothing)); return pane; }
+  const head = `POST ${r.path}\n` + (r.auth ? `Authorization: ${r.auth}\n` : "") + "\n";
+  const edited = r.sent !== null && r.sent !== r.wire;
+  const pre = el("pre", { tabIndex: 0 }, head, ...(edited ? changed(r.wire, r.sent) : readable(r.wire, state.order)));
+  pane.append(pre);
+  return pane;
+}
+
+function verdict(r) {
+  const box = el("div", { className: "verdict", role: "status" });
+  if (state.failed) { box.append(el("p", {}, t().failed)); return box; }
+  if (state.busy || !r) { box.append(el("p", {}, state.busy ? t().busy : t().idle)); return box; }
+  const line = t().out[r.outcome];
+  const stolen = r.paid.filter(p => p.to !== SUPPLIER).reduce((s, p) => s + p.amount, 0);
+  box.classList.toggle("bad", BAD.includes(r.outcome));
+  box.classList.toggle("good", GOOD.includes(r.outcome));
+  box.append(el("p", {}, typeof line === "function" ? line({ n: r.paid.length, sum: money(stolen) }) : line));
+  if (r.errors.length) box.append(el("small", {}, t().answer + [...new Set(r.errors)].join(", ")));
+  return box;
+}
+
+function ledger(id, r) {
+  const list = el("ol", { tabIndex: 0 });
+  const all = r ? r.payments : [];
+  const start = all.length - (state.fresh[id] || 0);
+  all.forEach((p, i) => {
+    const mine = p.to !== SUPPLIER;
+    list.prepend(el("li", { className: (mine ? "theft " : "") + (i >= start ? "new" : "") },
+      el("span", {}, `${mine ? t().you : t().supplier} (${p.to})`), el("span", {}, money(p.amount))));
+  });
+  if (!all.length) list.append(el("li", {}, t().none));
+  return el("div", { className: "ledger" }, el("h3", {}, t().ledger), list);
+}
+
+function draw() {
+  document.documentElement.lang = state.lang === "pt" ? "pt-BR" : "en";
+  document.querySelectorAll("[data-t]").forEach(n => { n.textContent = t()[n.dataset.t]; });
+  $("attacks").replaceChildren(...Object.entries(t().attacks).map(([id, [name, what]]) =>
+    el("button", { disabled: state.busy, ariaPressed: String(state.attack === id), onclick: () => run(id) }, el("b", {}, name), el("span", {}, what))));
+  $("lanes").replaceChildren(...["plain", "selo"].map(id => {
+    const r = state.lanes[id];
+    const sum = (r ? r.payments : []).filter(p => p.to !== SUPPLIER).reduce((s, p) => s + p.amount, 0);
+    return el("section", { className: "lane" },
+      el("header", {}, el("h2", {}, t()[id]), el("div", { className: "take" + (sum ? " hit" : "") }, el("strong", {}, money(sum)), t().take)),
+      verdict(r), wirePane(id, r), ledger(id, r));
+  }));
+  document.querySelectorAll("mark.cut").forEach(m => {
+    const pre = m.parentElement; pre.scrollTop = m.offsetTop - pre.offsetTop - pre.clientHeight / 2;
+  });
+  state.fresh = {};
+}
+
+async function post(path, body) {
+  state.busy = true; state.failed = false; draw();
+  try {
+    const res = await fetch(path, { method: "POST", body: JSON.stringify(body) });
+    if (!res.ok) throw new Error(res.status);
+    return await res.json();
+  } catch { state.failed = true; return null; } finally { state.busy = false; }
+}
+
+async function run(attack) {
+  if (!$("order").reportValidity()) return;
+  state.attack = attack;
+  state.order = { amount: Number($("amount").value), note: $("note").value };
+  const out = await post("/run", { attack, ...state.order });
+  if (out) for (const id in out) {
+    state.lanes[id] = { ...out[id], held: out[id].outcome === "held" };
+    state.fresh[id] = out[id].paid.length;
+  }
+  draw();
+  document.querySelector(`#attacks [aria-pressed=true]`)?.focus({ preventScroll: true });
+}
+
+async function deliver(id, text) {
+  const r = await post("/deliver", { lane: id, text });
+  if (r) {
+    // Recusada: continua na mesa, para tentar outra edicao.
+    state.lanes[id] = { ...r, held: r.outcome === "refused", draft: text };
+    state.fresh[id] = r.paid.length;
+  }
+  draw();
+}
+
+$("order").onsubmit = e => { e.preventDefault(); run(state.attack || "listen"); };
+$("reset").onclick = async () => {
+  if (await post("/reset", {})) { state.lanes = { plain: null, selo: null }; state.attack = null; }
+  draw();
+};
+$("lang").onclick = () => {
+  const untouched = $("note").value === t().noteValue;
+  state.lang = state.lang === "pt" ? "en" : "pt";
+  if (untouched) $("note").value = t().noteValue;
+  draw();
+};
+$("note").value = t().noteValue;
+draw();
+</script>
+</body>
+</html>
