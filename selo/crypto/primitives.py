@@ -28,6 +28,11 @@ class _FixedBytes(bytes):
     _label: str = "valor"
 
     def __new__(cls, data: bytes | bytearray | memoryview) -> _FixedBytes:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise SeloError(
+                cls._error_code,
+                f"{cls._label} deve ser bytes",
+            )
         raw = bytes(data)
         if len(raw) != cls._expected_len:
             raise SeloError(

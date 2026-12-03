@@ -66,17 +66,6 @@ def _(v: float, out: list) -> None:
     out.append(number(v))
 
 
-def _write_delimited(
-    items: Any, open_ch: str, close_ch: str, write_item: Any, out: list[str]
-) -> None:
-    out.append(open_ch)
-    for i, item in enumerate(items):
-        if i:
-            out.append(",")
-        write_item(item, out)
-    out.append(close_ch)
-
-
 @_write.register(dict)
 def _(v: dict, out: list) -> None:
     keys = []
@@ -85,19 +74,25 @@ def _(v: dict, out: list) -> None:
             raise SeloError("bad_json", "chave de objeto nao e string")
         keys.append(k)
     keys.sort(key=lambda k: k.encode("utf-16-be", "surrogatepass"))
-
-    def _write_entry(key: str, buf: list[str]) -> None:
-        buf.append(_string(key))
-        buf.append(":")
-        _write(v[key], buf)
-
-    _write_delimited(keys, "{", "}", _write_entry, out)
+    out.append("{")
+    for i, k in enumerate(keys):
+        if i:
+            out.append(",")
+        out.append(_string(k))
+        out.append(":")
+        _write(v[k], out)
+    out.append("}")
 
 
 @_write.register(list)
 @_write.register(tuple)
 def _(v: list | tuple, out: list) -> None:
-    _write_delimited(v, "[", "]", _write, out)
+    out.append("[")
+    for i, item in enumerate(v):
+        if i:
+            out.append(",")
+        _write(item, out)
+    out.append("]")
 
 
 def _string(s: str) -> str:

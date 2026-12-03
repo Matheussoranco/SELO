@@ -248,7 +248,9 @@ class Organization:
         self.audit.save(os.path.join(directory, "audit.jsonl"))
 
     @classmethod
-    def load(cls, directory: str, keystore: Any) -> Organization:
+    def load(
+        cls, directory: str, keystore: Any, *, verify_audit: bool = False
+    ) -> Organization:
         with open(os.path.join(directory, "org.json"), encoding="utf-8") as fh:
             st = json.load(fh)
         master = keystore.load("org_master")
@@ -259,7 +261,7 @@ class Organization:
         org = cls(st["name"], master, st["revocations_url"], st["escrow_enabled"])
         org.revoked, org.seq = st["revoked"], st["seq"]
         org.audit = AuditLog.load(os.path.join(directory, "audit.jsonl"))
-        if not org.audit.verify():
+        if verify_audit and not org.audit.verify():
             raise SeloError("audit_tampered", "log de auditoria adulterado")
         return org
 

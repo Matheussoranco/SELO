@@ -132,7 +132,7 @@ class RefAgent:
         except Exception:  # noqa: BLE001
             return Response(200, _err(None, -32700, "parse error"))
         rid, method, params = rpc.get("id"), rpc.get("method"), rpc.get("params") or {}
-        handler = self._rpc_methods.get(method)
+        handler = self._rpc_methods.get(method) if isinstance(method, str) else None
         if handler is None:
             return Response(200, _err(rid, -32601, "method not found"))
         try:

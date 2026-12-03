@@ -56,6 +56,14 @@ class PrimitiveValueTypesTest(unittest.TestCase):
             Ed25519PublicKey(b"short")
         self.assertEqual(cm.exception.code, "bad_key")
 
+        # Reject non-bytes inputs such as int (bytes(32) would silently yield 32 zero bytes)
+        with self.assertRaises(SeloError) as cm:
+            SymmetricKey(32)  # type: ignore[arg-type]
+        self.assertEqual(cm.exception.code, "bad_key")
+        with self.assertRaises(SeloError) as cm:
+            Nonce(12)  # type: ignore[arg-type]
+        self.assertEqual(cm.exception.code, "bad_nonce")
+
         with self.assertRaises(SeloError) as cm:
             Signature(b"short")
         self.assertEqual(cm.exception.code, "bad_signature")
@@ -190,8 +198,11 @@ class OrchestrationAndCleanupTest(unittest.TestCase):
             fh.write(json.dumps(rec) + "\n")
 
         self.assertFalse(AuditLog.load(audit_path).verify())
+        # Default load stays available for revocation serving; verify_audit=True fails closed
+        reloaded = Organization.load(tmp, ks)
+        self.assertFalse(reloaded.audit.verify())
         with self.assertRaises(SeloError) as cm:
-            Organization.load(tmp, ks)
+            Organization.load(tmp, ks, verify_audit=True)
         self.assertEqual(cm.exception.code, "audit_tampered")
 
     def test_keystore_abc_and_factory(self) -> None:
@@ -237,9 +248,50 @@ class OrchestrationAndCleanupTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(captured_timeouts, [2.5])
 
-        # JCS canonicalizes numbers with leading zeros identically
+        # JCS canonicalizes numbers with leading zeros identically and preserves deep nesting
         self.assertEqual(jcs.number(0.000125), "0.000125")
         self.assertEqual(jcs.canonicalize({"b": [1, 2], "a": True}), b'{"a":true,"b":[1,2]}')
+        deep_obj: dict[str, object] = {}
+        cur_obj = deep_obj
+        for _ in range(400):
+            nxt: dict[str, object] = {}
+            cur_obj["a"] = nxt
+            cur_obj = nxt
+        self.assertTrue(jcs.canonicalize(deep_obj).startswith(b'{"a":{"a":'))
+
+        deep_list: list[object] = []
+        cur_list = deep_list
+        for _ in range(400):
+            nxt_l: list[object] = []
+            cur_list.append(nxt_l)
+            cur_list = nxt_l
+        self.assertTrue(jcs.canonicalize(deep_list).startswith(b"[[[["))
+
+        # HttpClient closes connection even on non-HTTP exceptions
+        err_conn = mock.MagicMock()
+        err_conn.request.side_effect = RuntimeError("boom")
+        client._conn_builders["http"] = lambda _u, _t: err_conn
+        with self.assertRaises(RuntimeError):
+            client.request("GET", "http://127.0.0.1:8080/x")
+        err_conn.close.assert_called_once()
+
+        # RefAgent handles unhashable/non-string method cleanly as -32601
+        from selo.refagent import RefAgent
+
+        agent = RefAgent("test")
+        for bad_method in (["x"], {"a": 1}, 123, None):
+            req = net.Request(
+                "POST",
+                "/",
+                {},
+                {},
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": bad_method}).encode(),
+                "127.0.0.1",
+            )
+            resp = agent.handle(req)
+            self.assertEqual(resp.status, 200)
+            payload = json.loads(resp.body)
+            self.assertEqual(payload["error"]["code"], -32601)
 
 
 if __name__ == "__main__":

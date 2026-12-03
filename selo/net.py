@@ -105,6 +105,9 @@ class HttpClient:
         except (OSError, http.client.HTTPException) as e:
             conn.close()
             raise SeloError("unreachable", f"{url}: {e}") from None
+        except BaseException:
+            conn.close()
+            raise
         return conn, resp
 
     def request(
