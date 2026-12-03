@@ -42,6 +42,47 @@ BASE_FIELDS = {
 }
 
 
+@dataclass(frozen=True)
+class EnvelopeContext:
+    """Agrupa os componentes criptograficos de um envelope para assinatura e decifragem."""
+
+    header: dict[str, Any]
+    aad: bytes
+    enc: bytes
+    ciphertext: bytes
+    capsule: dict[str, Any] | None = None
+    signature: bytes = b""
+
+    def signing_input(self) -> bytes:
+        return (
+            SIG_DOMAIN
+            + sha256(self.aad)
+            + self.enc
+            + sha256(self.ciphertext)
+            + capsule_digest(self.capsule)
+        )
+
+    def verify_signature(self, sig_pub: bytes) -> None:
+        if not ed25519_verify(sig_pub, self.signature, self.signing_input()):
+            raise SeloError("bad_signature")
+
+    @classmethod
+    def from_wire(cls, env: dict[str, Any], header: dict[str, Any]) -> EnvelopeContext:
+        aad = jcs.canonicalize(header)
+        enc = unb64u(env["enc"])
+        ciphertext = unb64u(env["ct"])
+        if len(ciphertext) > MAX_BODY:
+            raise SeloError("body_too_large")
+        return cls(
+            header=header,
+            aad=aad,
+            enc=enc,
+            ciphertext=ciphertext,
+            capsule=env.get("escrow"),
+            signature=unb64u(env["sig"]),
+        )
+
+
 @dataclass
 class Opened:
     header: dict[str, Any]
@@ -93,9 +134,10 @@ def seal(
     )
     capsule = make_capsule(escrow, aad, ctx.key + ctx.base_nonce) if escrow else None
     ct = ctx.seal(aad, plaintext)
-    sig = sender.sig_key.sign(
-        SIG_DOMAIN + sha256(aad) + enc + sha256(ct) + capsule_digest(capsule)
+    envelope_ctx = EnvelopeContext(
+        header=h, aad=aad, enc=enc, ciphertext=ct, capsule=capsule
     )
+    sig = sender.sig_key.sign(envelope_ctx.signing_input())
     env: dict[str, Any] = {"h": h, "enc": b64u(enc), "ct": b64u(ct), "sig": b64u(sig)}
     if capsule is not None:
         env["escrow"] = capsule
@@ -167,24 +209,14 @@ def open_envelope(
     agree_sk = me.agree_key_for(h["recipient_seq"], now)
     check_lifetime(h, now)
 
+    ctx: EnvelopeContext | None = None
     # Tenta verificar a assinatura com chave em cache ANTES de buscar o Card (secao 8.3, ordem 5 antes de 4 para agentes conhecidos)
-    cached_sig_pub = None
-    if get_cached_sender_key is not None:
-        cached_sig_pub = get_cached_sender_key(h)
-
+    cached_sig_pub = (
+        get_cached_sender_key(h) if get_cached_sender_key is not None else None
+    )
     if cached_sig_pub is not None:
-        # Verifica a assinatura com a chave em cache ANTES de buscar o Card
-        capsule = env.get("escrow")
-        aad = jcs.canonicalize(h)
-        enc, ct = unb64u(env["enc"]), unb64u(env["ct"])
-        if len(ct) > MAX_BODY:
-            raise SeloError("body_too_large")
-        if not ed25519_verify(
-            cached_sig_pub,
-            unb64u(env["sig"]),
-            SIG_DOMAIN + sha256(aad) + enc + sha256(ct) + capsule_digest(capsule),
-        ):
-            raise SeloError("bad_signature")
+        ctx = EnvelopeContext.from_wire(env, h)
+        ctx.verify_signature(cached_sig_pub)
 
     sender = resolve_sender(h)
     if sender.agent_id != h["sender"]:
@@ -193,26 +225,17 @@ def open_envelope(
         raise SeloError("bad_signature", "chave do remetente fora da janela")
 
     # Se nao verificamos com chave em cache, verifica agora com a chave do Card resolvido
-    if cached_sig_pub is None:
-        capsule = env.get("escrow")
-        aad = jcs.canonicalize(h)
-        enc, ct = unb64u(env["enc"]), unb64u(env["ct"])
-        if len(ct) > MAX_BODY:
-            raise SeloError("body_too_large")
-        if not ed25519_verify(
-            sender.kel.entry(h["sender_seq"]).sig_pub,
-            unb64u(env["sig"]),
-            SIG_DOMAIN + sha256(aad) + enc + sha256(ct) + capsule_digest(capsule),
-        ):
-            raise SeloError("bad_signature")
+    if ctx is None:
+        ctx = EnvelopeContext.from_wire(env, h)
+        ctx.verify_signature(sender.kel.entry(h["sender_seq"]).sig_pub)
 
     replay(h["sender"], h["msg"], h["exp"])
     org = escrow_org(sender)
     if org is not None:
-        check_capsule_shape(capsule, org)
-    elif capsule is not None:
+        check_capsule_shape(ctx.capsule, org)
+    elif ctx.capsule is not None:
         raise SeloError("bad_envelope", "capsula de escrow inesperada")
-    pt = hpke.setup_base_r(enc, agree_sk, INFO).open(aad, ct)
+    pt = hpke.setup_base_r(ctx.enc, agree_sk, INFO).open(ctx.aad, ctx.ciphertext)
     try:
         body = json.loads(pt)
     except ValueError:
