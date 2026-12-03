@@ -16,3 +16,7 @@ __pycache__/
 .coverage
 .mypy_cache/
 .pytest_cache/
+
+# Local scan reports and other generated files
+bandit_report*.json
+uv.lock
