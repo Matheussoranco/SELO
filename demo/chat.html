@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SELO chat</title>
+<style>
+:root {
+  --ground: #e9edf0; --paper: #fff; --ink: #14222c; --soft: #51626e; --line: #c6d0d7; --sealed: #0a5a8a; --theft: #bf1229;
+  --wire: #14222c; --wire-ink: #c5d3dc;
+  --sans: Bahnschrift, "DIN Alternate", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, Menlo, monospace;
+  --cols: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1fr);
+}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; background: var(--ground); color: var(--ink); font: 16px/1.4 var(--sans); display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; }
+button, input { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--sealed); outline-offset: 2px; }
+header { background: var(--paper); padding: 18px 24px; display: flex; justify-content: space-between; align-items: center; gap: 24px; }
+h1 { font-size: 26px; line-height: 1.15; margin: 0; }
+header p { margin: 4px 0 0; color: var(--soft); }
+header div:last-child { display: flex; gap: 16px; flex: none; }
+header button { background: none; border: 0; padding: 4px 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; color: var(--soft); }
+.names, .row, .write { display: grid; grid-template-columns: var(--cols); }
+.names, #log, .write { overflow: hidden; scrollbar-gutter: stable; }
+#log { overflow-y: auto; }
+.names { border-bottom: 1px solid var(--line); background: var(--paper); }
+.names h2 { font-size: 18px; margin: 0; padding: 8px 24px; }
+.names h2:nth-child(2) { background: var(--wire); color: var(--wire-ink); font-weight: 400; }
+#thread { min-height: 100%; background: linear-gradient(90deg, transparent calc(100% / 2.8), var(--wire) 0, var(--wire) calc(180% / 2.8), transparent 0); }
+.row { animation: land .4s ease-out; }
+.end { padding: 14px 24px; min-width: 0; }
+.end p { margin: 0 0 8px; padding: 10px 14px; border-radius: 6px; background: var(--paper); font-size: 19px; line-height: 1.3; overflow-wrap: anywhere; }
+.end.from p { background: var(--sealed); color: #fff; }
+.end small { color: var(--soft); font-size: 14px; }
+.end code { display: block; width: fit-content; margin-top: 2px; padding: 5px 9px; border-radius: 4px; font: 600 clamp(12px, 1vw, 17px)/1.4 var(--mono); }
+.end code span { display: block; }
+.cipher { padding: 14px 24px; color: var(--wire-ink); min-width: 0; }
+.cipher b { display: block; font-weight: 400; font-size: 26px; line-height: 1; color: #fff; }
+.cipher code { font: 14px/1.5 var(--mono); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
+.write { background: var(--paper); border-top: 1px solid var(--line); align-items: center; }
+.write form { padding: 12px 24px; display: flex; gap: 8px; }
+.write input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; background: var(--paper); }
+.write button { border: 0; border-radius: 4px; padding: 8px 16px; background: var(--sealed); color: #fff; cursor: pointer; }
+#failed { margin: 0; text-align: center; color: var(--theft); padding: 0 12px; }
+@keyframes land { from { transform: translateY(12px); } }
+@media (prefers-reduced-motion: reduce) { .row { animation: none; } }
+@media (max-width: 800px) {
+  header { flex-wrap: wrap; padding: 12px; gap: 8px; }
+  .names { display: none; }
+  .row, .write { grid-template-columns: minmax(0, 1fr); }
+  #thread { background: none; }
+  .row { border-bottom: 1px solid var(--line); }
+  .end, .cipher, .write form { padding: 10px 12px; }
+  .cipher { background: var(--wire); }
+  .cipher b { display: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div><h1 data-t="title"></h1><p data-t="intro"></p></div>
+  <div><button id="again" data-t="again"></button><button id="lang" data-t="other"></button></div>
+</header>
+<div class="names"><h2>Alice</h2><h2 data-t="wire"></h2><h2>Bob</h2></div>
+<main id="log" tabindex="0"><div id="thread" aria-live="polite"></div></main>
+<div class="write">
+  <form data-from="alice"><input maxlength="200" required><button data-t="send"></button></form>
+  <p id="failed" role="alert"></p>
+  <form data-from="bob"><input maxlength="200" required><button data-t="send"></button></form>
+</div>
+<script>
+const TEXT = {
+  en: {
+    title: "Alice and Bob are talking through SELO",
+    intro: "Every message gets a new key. Each side works it out alone, so the key is never sent.",
+    again: "Play again", other: "Português", wire: "What the network sees", send: "Send", key: "Encryption key",
+    write: { alice: "Write as Alice", bob: "Write as Bob" },
+    failed: "Message not delivered. Check that python -m demo.chat is running.",
+    script: [
+      ["alice", "Hi Bob, can you pay the supplier today?"],
+      ["bob", "Sure. How much?"],
+      ["alice", "R$ 48,000. Keep it between us."],
+      ["bob", "Done. The receipt number is 5521."],
+    ],
+  },
+  pt: {
+    title: "Alice e Bob estão conversando pelo SELO",
+    intro: "Cada mensagem ganha uma chave nova. Cada lado a calcula sozinho, então a chave nunca é enviada.",
+    again: "Repetir", other: "English", wire: "O que a rede vê", send: "Enviar", key: "Chave de cifragem",
+    write: { alice: "Escreva como Alice", bob: "Escreva como Bob" },
+    failed: "Mensagem não entregue. Confira se python -m demo.chat está rodando.",
+    script: [
+      ["alice", "Oi, Bob. Você consegue pagar o fornecedor hoje?"],
+      ["bob", "Claro. Quanto?"],
+      ["alice", "R$ 48.000. Fica entre nós."],
+      ["bob", "Pago. O número do recibo é 5521."],
+    ],
+  },
+};
+const $ = id => document.getElementById(id);
+let lang = new URLSearchParams(location.search).get("lang") || (navigator.language.startsWith("pt") ? "pt" : "en");
+if (!TEXT[lang]) lang = "en";
+let playing = 0;
+const t = () => TEXT[lang];
+
+function el(tag, props = {}, ...kids) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+}
+
+// A cor sai da propria chave: chaves iguais, cores iguais.
+function keyBox(key) {
+  const box = el("code", {}, el("span", {}, key.slice(0, 32)), el("span", {}, key.slice(32)));
+  box.style.background = `hsl(${parseInt(key.slice(0, 4), 16) % 360} 85% 80%)`;
+  return box;
+}
+
+function end(name, m) {
+  const from = m.from === name;
+  return el("div", { className: "end" + (from ? " from" : "") },
+    el("p", {}, from ? m.sent : m.received),
+    el("small", {}, t().key), keyBox(from ? m.sender_key : m.receiver_key));
+}
+
+function show(m) {
+  $("thread").append(el("div", { className: "row" }, end("alice", m),
+    el("div", { className: "cipher" }, el("b", { ariaHidden: "true" }, m.from === "alice" ? "→" : "←"), el("code", { title: m.wire }, m.wire)),
+    end("bob", m)));
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+async function send(from, text) {
+  $("failed").textContent = "";
+  try {
+    const res = await fetch("/send", { method: "POST", body: JSON.stringify({ from, text }) });
+    if (!res.ok) throw new Error(res.status);
+    return await res.json();
+  } catch { $("failed").textContent = t().failed; return null; }
+}
+
+async function play() {
+  const mine = ++playing;
+  $("thread").replaceChildren();
+  for (const [from, text] of t().script) {
+    await new Promise(r => setTimeout(r, 1500));
+    if (mine !== playing) return;
+    const m = await send(from, text);
+    if (!m || mine !== playing) return;
+    show(m);
+  }
+}
+
+function label() {
+  document.documentElement.lang = lang === "pt" ? "pt-BR" : "en";
+  document.querySelectorAll("[data-t]").forEach(n => { n.textContent = t()[n.dataset.t]; });
+  document.querySelectorAll("form").forEach(f => { f.elements[0].placeholder = f.elements[0].ariaLabel = t().write[f.dataset.from]; });
+}
+
+document.querySelectorAll("form").forEach(f => {
+  f.onsubmit = async e => {
+    e.preventDefault();
+    playing++; // quem escreve assume a conversa
+    const box = f.elements[0], text = box.value;
+    box.value = "";
+    const m = await send(f.dataset.from, text);
+    if (m) show(m); else box.value = text;
+  };
+});
+$("again").onclick = play;
+$("lang").onclick = () => { lang = lang === "pt" ? "en" : "pt"; label(); play(); };
+label();
+play();
+</script>
+</body>
+</html>

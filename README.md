@@ -40,6 +40,20 @@ python -m pip install -e .
 
 `cryptography` é a única dependência direta de execução. O `a2a-sdk` só é necessário para os testes de interoperabilidade.
 
+## Demo ao vivo
+
+```sh
+python -m demo
+```
+
+A página que se abre coloca você no controle de um gateway hostil entre dois agentes. O mesmo pagamento passa por A2A comum e por sidecars SELO reais, e cada ataque (ler, desviar, repetir, fingir ser Alice ou Bob, editar à mão) atinge os dois caminhos. Tudo roda em loopback, sem internet. Na demo, Alice e Bob já conhecem o `agent_id` um do outro (`trust.peers`); sem isso, o primeiro contato confia na URL usada, como descreve o [modelo de ameaça](docs/spec/modelo-de-ameaca.md).
+
+Para ver Alice e Bob conversando, com a chave de cifragem de cada mensagem:
+
+```sh
+python -m demo.chat
+```
+
 ## Primeira mensagem
 
 Use a mesma pasta de trabalho e o mesmo ambiente virtual em todos os terminais. Deixe os agentes e os sidecars rodando até terminar o teste.
