@@ -35,19 +35,7 @@ from .crypto.ratchet import open_with
 from .errors import SeloError
 from .escrow import EscrowTarget, capsule_digest, open_capsule
 from .net import HttpClient, HttpServer, Request, Response
-
-try:
-    from .optional.shamir import combine, random_secret, split
-except ImportError:
-    combine = split = None
-    def random_secret() -> bytes:
-        """Segredo uniforme em [0, 2^256) usando rejeicao."""
-        import secrets
-        P = 2**256 - 189
-        while True:
-            value = secrets.randbelow(2**256)
-            if value < P:
-                return value.to_bytes(32, "big")
+from .optional.shamir import combine, random_secret, split
 
 REVOCATIONS_DEFAULT = 3600
 REVOCATIONS_MAX = 24 * 3600
@@ -182,14 +170,10 @@ class Organization:
         )
 
     def master_shares(self, threshold: int, shares: int) -> list[tuple[int, str]]:
-        if split is None:
-            raise SeloError("not_supported", "Shamir secret sharing nao disponivel")
         return [(x, b64u(y)) for x, y in split(self.master, threshold, shares)]
 
     @staticmethod
     def master_from_shares(parts: list[tuple[int, str]]) -> bytes:
-        if combine is None:
-            raise SeloError("not_supported", "Shamir secret sharing nao disponivel")
         return combine([(x, unb64u(y)) for x, y in parts])
 
     # -- auditoria (escrow) ---------------------------------------------------------------
@@ -275,6 +259,8 @@ class Organization:
         org = cls(st["name"], master, st["revocations_url"], st["escrow_enabled"])
         org.revoked, org.seq = st["revoked"], st["seq"]
         org.audit = AuditLog.load(os.path.join(directory, "audit.jsonl"))
+        if not org.audit.verify():
+            raise SeloError("audit_tampered", "log de auditoria adulterado")
         return org
 
     def serve(
@@ -311,20 +297,24 @@ class AuditLog:
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
 
+    @staticmethod
+    def _record_hash(body: dict[str, Any]) -> str:
+        return b64u(sha256(jcs.canonicalize(body)))
+
     def append(self, entry: dict[str, Any]) -> str:
         prev = self.records[-1]["hash"] if self.records else ""
         body = dict(entry, prev=prev)
-        rec = dict(body, hash=b64u(sha256(jcs.canonicalize(body))))
-        self.records.append(rec)
-        return rec["hash"]
+        digest = self._record_hash(body)
+        self.records.append(dict(body, hash=digest))
+        return digest
 
     def verify(self) -> bool:
         prev = ""
         for rec in self.records:
+            if not isinstance(rec, dict) or not isinstance(rec.get("hash"), str):
+                return False
             body = {k: v for k, v in rec.items() if k != "hash"}
-            if body.get("prev") != prev or rec["hash"] != b64u(
-                sha256(jcs.canonicalize(body))
-            ):
+            if body.get("prev") != prev or rec["hash"] != self._record_hash(body):
                 return False
             prev = rec["hash"]
         return True
@@ -548,9 +538,7 @@ def run_cli(a: Any) -> int:
         org.save_state(a.dir)
         print(json.dumps(org.revocation_list(now), indent=2))
     elif a.org_cmd == "shares":
-            if split is None or combine is None:
-                raise SeloError("not_supported", "Shamir secret sharing nao disponivel; instale modulo optional")
-            print(json.dumps(org.master_shares(a.threshold, a.count), indent=2))
+        print(json.dumps(org.master_shares(a.threshold, a.count), indent=2))
     elif a.org_cmd == "audit":
         with open(a.capture, encoding="utf-8") as fh:
             records = [json.loads(line) for line in fh if line.strip()]

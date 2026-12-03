@@ -17,6 +17,7 @@ anuncia ``READY {"url": ...}``.
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as _dt
 import json
 import queue
@@ -24,7 +25,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from .net import HttpServer, Request, Response, sse_event
@@ -62,6 +63,28 @@ class RefAgent:
         ] = []  # notificacoes push recebidas por este agente
         self._lock = threading.RLock()
         self.server: HttpServer | None = None
+        self._rpc_methods: dict[
+            str, Callable[[Any, dict[str, Any], Request], Response]
+        ] = {
+            "SendMessage": lambda rid, params, req: Response(
+                200, _ok(rid, {"task": self._send(params, req)})
+            ),
+            "SendStreamingMessage": self._rpc_send_streaming,
+            "SubscribeToTask": self._rpc_subscribe,
+            "GetTask": lambda rid, params, _req: Response(
+                200, _ok(rid, self._task(params.get("id")))
+            ),
+            "ListTasks": self._rpc_list_tasks,
+            "CancelTask": lambda rid, params, _req: Response(
+                200, _ok(rid, self._cancel(params.get("id")))
+            ),
+            "CreateTaskPushNotificationConfig": lambda rid, params, _req: Response(
+                200, _ok(rid, self._add_push(params))
+            ),
+            "GetTaskPushNotificationConfig": self._rpc_get_push,
+            "ListTaskPushNotificationConfigs": self._rpc_list_push,
+            "DeleteTaskPushNotificationConfig": self._rpc_delete_push,
+        }
 
     # -- servidor -------------------------------------------------------------------------
     def start(self, host: str = "127.0.0.1", port: int = 0) -> RefAgent:
@@ -109,47 +132,53 @@ class RefAgent:
         except Exception:  # noqa: BLE001
             return Response(200, _err(None, -32700, "parse error"))
         rid, method, params = rpc.get("id"), rpc.get("method"), rpc.get("params") or {}
-        try:
-            if method == "SendMessage":
-                return Response(200, _ok(rid, {"task": self._send(params, req)}))
-            if method == "SendStreamingMessage":
-                task = self._send(params, req)
-                return self._sse(rid, task["id"], first={"task": task})
-            if method == "SubscribeToTask":
-                task = self._task(params.get("id"))
-                return self._sse(rid, task["id"], first={"task": task})
-            if method == "GetTask":
-                return Response(200, _ok(rid, self._task(params.get("id"))))
-            if method == "ListTasks":
-                with self._lock:
-                    return Response(200, _ok(rid, {"tasks": list(self.tasks.values())}))
-            if method == "CancelTask":
-                return Response(200, _ok(rid, self._cancel(params.get("id"))))
-            if method == "CreateTaskPushNotificationConfig":
-                return Response(200, _ok(rid, self._add_push(params)))
-            if method == "GetTaskPushNotificationConfig":
-                cfg = self.push.get(params.get("taskId"), {}).get(params.get("id"))
-                if cfg is None:
-                    return Response(200, _err(rid, -32001, "config not found"))
-                return Response(200, _ok(rid, cfg))
-            if method == "ListTaskPushNotificationConfigs":
-                return Response(
-                    200,
-                    _ok(
-                        rid,
-                        {
-                            "configs": list(
-                                self.push.get(params.get("taskId"), {}).values()
-                            )
-                        },
-                    ),
-                )
-            if method == "DeleteTaskPushNotificationConfig":
-                self.push.get(params.get("taskId"), {}).pop(params.get("id"), None)
-                return Response(200, _ok(rid, {}))
+        handler = self._rpc_methods.get(method)
+        if handler is None:
             return Response(200, _err(rid, -32601, "method not found"))
+        try:
+            return handler(rid, params, req)
         except KeyError as e:
             return Response(200, _err(rid, -32001, f"task not found: {e}"))
+
+    def _rpc_send_streaming(
+        self, rid: Any, params: dict[str, Any], req: Request
+    ) -> Response:
+        task = self._send(params, req)
+        return self._sse(rid, task["id"], first={"task": task})
+
+    def _rpc_subscribe(
+        self, rid: Any, params: dict[str, Any], _req: Request
+    ) -> Response:
+        task = self._task(params.get("id"))
+        return self._sse(rid, task["id"], first={"task": task})
+
+    def _rpc_list_tasks(
+        self, rid: Any, _params: dict[str, Any], _req: Request
+    ) -> Response:
+        with self._lock:
+            return Response(200, _ok(rid, {"tasks": list(self.tasks.values())}))
+
+    def _rpc_get_push(
+        self, rid: Any, params: dict[str, Any], _req: Request
+    ) -> Response:
+        cfg = self.push.get(params.get("taskId"), {}).get(params.get("id"))
+        if cfg is None:
+            return Response(200, _err(rid, -32001, "config not found"))
+        return Response(200, _ok(rid, cfg))
+
+    def _rpc_list_push(
+        self, rid: Any, params: dict[str, Any], _req: Request
+    ) -> Response:
+        return Response(
+            200,
+            _ok(rid, {"configs": list(self.push.get(params.get("taskId"), {}).values())}),
+        )
+
+    def _rpc_delete_push(
+        self, rid: Any, params: dict[str, Any], _req: Request
+    ) -> Response:
+        self.push.get(params.get("taskId"), {}).pop(params.get("id"), None)
+        return Response(200, _ok(rid, {}))
 
     # -- tarefas --------------------------------------------------------------------------
     def _send(self, params: dict[str, Any], req: Request) -> dict[str, Any]:
@@ -189,7 +218,7 @@ class RefAgent:
             self._artifact(task_id, f"eco: {text}")
             self._set_state(task_id, "TASK_STATE_COMPLETED")
         with self._lock:
-            return json.loads(json.dumps(self.tasks[task_id]))
+            return copy.deepcopy(self.tasks[task_id])
 
     def _work(self, task_id: str, steps: int) -> None:
         for i in range(steps):
@@ -204,14 +233,14 @@ class RefAgent:
 
     def _task(self, task_id: Any) -> dict[str, Any]:
         with self._lock:
-            return json.loads(json.dumps(self.tasks[task_id]))
+            return copy.deepcopy(self.tasks[task_id])
 
     def _cancel(self, task_id: Any) -> dict[str, Any]:
         with self._lock:
             task = self.tasks[task_id]
             if task["status"]["state"] not in FINAL:
                 self._set_state(task_id, "TASK_STATE_CANCELED")
-            return json.loads(json.dumps(task))
+            return copy.deepcopy(task)
 
     def _set_state(self, task_id: str, state: str) -> None:
         with self._lock:
